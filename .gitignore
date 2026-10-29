@@ -1,0 +1,26 @@
+node_modules
+dist
+dist-ssr
+dist-electron
+release
+.electron-data
+.electron-cache
+.electron-gyp-cache
+*.local
+*.tsbuildinfo
+
+# vue-tsc -b 编译 vite.config.ts 产生的冗余产物（源文件为 vite.config.ts）
+vite.config.js
+vite.config.d.ts
+.DS_Store
+
+# 临时调试脚本与诊断产物（P2 仓库卫生）
+tmp-*.js
+ce-diag-*.txt
+_smoke_*.mjs
+.vscode/*
+!.vscode/extensions.json
+*.log
+.env
+.env.local
+.cache
