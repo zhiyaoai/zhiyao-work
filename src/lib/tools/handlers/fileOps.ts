@@ -45,6 +45,67 @@ export function resetSearchCodebaseFlag() {
   _searchCodebaseUsed = false
 }
 
+/** P3-5b（20261102 二阶 PRD，SparkIcon 白屏事故）edit_file 依赖预检：
+ *  编辑的文件 import 了本会话从未读取过的本地模块时附软提示（不阻断）——
+ *  实测事故链：AI 改 Home.tsx 保留 `import { SparkIcon }` 但从未读过 icons.tsx，
+ *  基于未验证假设编辑 → 白屏。lint 不查跨模块导出（ESLint 无 import 插件配置时），
+ *  tsc 才查——预检把"未验证依赖"在编辑当下暴露给 AI。
+ *  范围限定：①只解析静态 import/export-from 的具名/默认导入（不碰动态 import 和
+ *  require——它们常是运行时条件性的，误报率高）；②只对项目内相对/别名路径且能
+ *  在文件树里找到的模块报警（npm 包无法读、报了也是噪音）；③每文件每会话只提示
+ *  一次（Set 去重，防重复编辑同文件刷屏）。 */
+const _importWarnedPaths = new Set<string>()
+function checkUnreadImports(content: string, path: string): string | null {
+  if (!_JS_LIKE_RE.test(path)) return null
+  const warnedKey = path
+  if (_importWarnedPaths.has(warnedKey)) return null
+  // 提取 import 说明符：import { A, B as C } from '...' / import X from '...' / export ... from '...'
+  const specRe = /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:([\w$]+)\s*,?\s*)?(?:\{([^}]*)\})?\s*(?:from\s+)?['"]([^'"]+)['"]/g
+  const ctxFiles = useAIStore.getState().conversationContext.files
+  const tree = useAppStore.getState().tree
+  const treePaths = new Set(tree ? getAllFilePaths(tree) : [])
+  const unread: string[] = []
+  let m: RegExpExecArray | null
+  while ((m = specRe.exec(content)) !== null) {
+    const specifiers = [
+      ...(m[1] ? [m[1]] : []),
+      ...((m[2] ?? '').split(',').map((s) => s.trim().split(/\s+as\s+/)[0].trim()).filter(Boolean)),
+    ]
+    if (specifiers.length === 0) continue
+    const src = m[3]
+    // 只看项目内模块：相对路径或 @/ 别名（npm 包读不到，报了是噪音）
+    if (!src.startsWith('.') && !src.startsWith('@/')) continue
+    // 解析到项目内真实文件（试扩展名组合）
+    const base = src.startsWith('@/') ? src.slice(2) : src
+    const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
+    const joined = src.startsWith('./') || src.startsWith('../')
+      ? normalizeRel(dir, base)
+      : base
+    const candidates = [joined, `${joined}.ts`, `${joined}.tsx`, `${joined}.js`, `${joined}.jsx`, `${joined}/index.ts`, `${joined}/index.tsx`]
+    const resolved = candidates.find((c) => treePaths.has(c))
+    if (!resolved) continue
+    // 已读（conversationContext 注册过）则跳过——导出清单 AI 已见过
+    if (ctxFiles[resolved]) continue
+    unread.push(`《${resolved}》（导入了 ${specifiers.slice(0, 4).join('、')}${specifiers.length > 4 ? ' 等' : ''}）`)
+    if (unread.length >= 3) break
+  }
+  if (unread.length === 0) return null
+  _importWarnedPaths.add(warnedKey)
+  return `\n〔依赖预检〕${path} 引用了本会话未读取过的本地模块：${unread.join('、')}。你在编辑中保留/引用了这些导入——若不确定其导出清单，先 read_file 确认再引用（lint 不检查跨模块导出缺失，只有 tsc/build 会炸，实测该疏漏曾致整站白屏）。`
+}
+/** JS/TS 家族扩展名（预检范围；.vue/.svelte 单文件组件同样适用） */
+const _JS_LIKE_RE = /\.(ts|tsx|js|jsx|mjs|cjs|vue|svelte|astro)$/
+/** 相对路径规范化（./x、../x 相对编辑文件目录） */
+function normalizeRel(dir: string, rel: string): string {
+  const parts = (dir ? dir.split('/') : [])
+  for (const seg of rel.split('/')) {
+    if (seg === '.' || seg === '') continue
+    if (seg === '..') parts.pop()
+    else parts.push(seg)
+  }
+  return parts.join('/')
+}
+
 /** 对标 Trae Effective Feedback：文件修改后静默执行 Lint 检查
  *  根据文件扩展名选择对应的语法检查工具，通过临时 PTY 静默执行
  *  返回 Lint 错误信息（前 500 字符）或 null（无错误/无 Linter/超时） */
@@ -419,11 +480,13 @@ export async function fileOpsHandler(ctx: ToolCtx): Promise<ToolResult> {
         useAIStore.getState().updateFileInContext(path, newContent)
         // 对标 Trae 索引层：编辑后用最新内容重建该文件的索引（BM25 + 符号）
         indexFile(path, newContent)
+        // P3-5b 依赖预检：编辑后内容引用了未读本地模块 → 软提示（每文件一次，不阻断）
+        const importWarn = checkUnreadImports(newContent, path)
         return {
           tool, success: true,
-          message: `文件已编辑: ${path}（替换成功，替换位置 ${firstIdx}，diff ${diff.length} 字符）`,
+          message: `文件已编辑: ${path}（替换成功，替换位置 ${firstIdx}，diff ${diff.length} 字符）${importWarn ?? ''}`,
           summary,
-          data: makeMetaLine(meta) + (preview ? '\n' + preview : ''),
+          data: makeMetaLine(meta) + (importWarn ? '\n' + importWarn.trim() + '\n---\n' : '') + (preview ? preview : ''),
           diff,
         }
       }
@@ -606,18 +669,17 @@ export async function fileOpsHandler(ctx: ToolCtx): Promise<ToolResult> {
                 ext: { read_mode: 'cached', start_line: 0, end_line: cachedLines, total_chars: cached.content.length },
               }
               // 闭环A修复：去重命中时直接回灌 conversationContext 缓存的完整内容，
-              // 而非指向"上方历史 tool_result"——上方历史可能已被 ageToolResults 压成"已老化"，
-              // 空指向会让 AI 陷入"去重提示说见上方→上方已老化→重读→又命中去重"死循环。
+              // 而非指向"上方历史 tool_result"——上方历史可能已被压缩分支截断，
               // 直接回灌内容 = 内容确定可见，AI 无需再读。
-              // P1 修复（2026-10，复盘二-2）：重复读行为纠正——实测 AI 会把"历史消息的老化
-              // 视图"（已老化·保留前 8 行）误当成"工具只给 8 行"而无参重读同一文件，
-              // 回灌虽完整但同样会随消息老化，形成"回灌→老化→再读"循环。
-              // 第 2 次命中起附纠正提示：区分"历史展示态"与"工具返回值"，给出正确续读方式。
-              const repeatCount = useAIStore.getState().bumpFullReadCount(path)
-              const correctiveHint = repeatCount >= 2
-                ? `\n\n〔重复读提示〕你已第 ${repeatCount} 次读取该文件。注意区分：历史消息里的"...(已老化，保留前 N 行)"是**历史消息的展示态**（重新调用工具永远能拿到完整内容，如本次回灌），不代表工具会拒绝给内容。无需再重复无参读取——本次已回灌完整内容；若此前回灌因消息老化在你上下文中不可见，改用 offset/limit 分段续读（每段独立成消息，不互相老化覆盖）；若是核对/比对任务（验证保存的文件与原文一致），用 diff_files 直接比对，无需读全文。`
-                : ''
-              const message = `文件已在上下文中（${cachedLines} 行），完整内容已重新注入下方（来自 context 缓存）。如需特定行段用 offset/limit 续读。${repeatCount >= 2 ? correctiveHint : ''}`.trim()
+              // 回灌闸已拆（2026-11-03 P0，调研报告 20261103_调研-上下文机制三重闸与竞品对标）：
+              // 源码考古证实 Cline 占位符改写的是历史旧结果、第二次读取照常返回全文，
+              // Roo 更是无任何拦截——"第2次起不给内容"是竞品没有的形态，且把机制
+              // 甩给模型消化（AI 分心绕行 offset/limit）。恢复竞品哲学：工具层从不
+              // 拒绝服务，重复读命中缓存回灌（零 I/O），token 成本由压缩层治理。
+              // bumpFullReadCount 保留（缺页钉住信号：count≥2 自动钉进工作集，
+              // ageToolResults 跳过该文件——热页承认是热页，不再是闸）。
+              useAIStore.getState().bumpFullReadCount(path)
+              const message = `文件已在上下文中（${cachedLines} 行），完整内容已重新注入下方（来自 context 缓存，零 I/O）。`
               return {
                 tool, success: true,
                 message,
@@ -775,45 +837,14 @@ export async function fileOpsHandler(ctx: ToolCtx): Promise<ToolResult> {
           if (!usedLineMode && totalLength > LARGE_FILE_THRESHOLD) {
             message += '\n  - 提示: 如仅需查找特定配置项/符号，用 search_codebase 按关键字定位比逐段全量读更高效；如需通读全文，用 read_file 的 offset/limit 分段续读。'
           }
-          // 同文件重复全量读检测：锚定"同一大文件被全量读"这个不可绕过的物理特征
-          // 第1次正常返回截断内容（给探索机会）；第2-3次不给内容只给精准续读引导
-          // （软提示可忽略，但不给内容无法忽略——逼 AI 用 offset/limit 或 search）
-          // 第4次仍退化 → 设 forceBreakLoop 由主循环硬中断
-          // 触发条件：!usedLineMode && hasMore = 全量读大文件且被截断（hasMore=true 即 totalLength>MAX_READ）
+          // 大文件闸与区间闸已拆（2026-11-03 P0，调研报告 20261103_调研-上下文机制三重闸
+          // 与竞品对标）：竞品工具层从不拒绝服务（Cline 第二次读照常返回全文、Roo 无任何
+          // 拦截）；"不给内容+硬中断"治的是逐轮老化自己造出来的"重复读"症状，且把绕行
+          // 成本转嫁给模型注意力。保留上方 >30K 的 search/分段**提示**（Roo 同款 2000 行
+          // 截断提示，只提示不拦截）；重复读取正常返回内容，token 由压缩层治理。
+          // 缺页钉住信号保留（count≥2 = 热页，ageToolResults 跳过该文件，非闸）。
           if (!usedLineMode && hasMore) {
-            const fullReadCount = useAIStore.getState().bumpFullReadCount(path)
-            if (fullReadCount >= 2 && fullReadCount <= 3) {
-              message = `[事实] 你已全量读 ${path} ${fullReadCount} 次，每次只能看到前 ${endLine} 行（共 ${totalLines} 行，已自动截断）。你想要的信息大概率在未返回的 ${totalLines - endLine} 行里，重复全量读永远看不到。本次不再返回重复内容。请用 read_file("${path}", offset=${endLine}, limit=200) 从此处续读，或用 search_codebase("关键字") 按关键字定位目标行。`
-              const repeatMeta: ToolMeta = { ...meta, shown_chars: 0, ext: { ...meta.ext, read_mode: 'repeat_blocked' } }
-              return { tool, success: true, message, summary, data: makeMetaLine(repeatMeta) }
-            }
-            if (fullReadCount >= 4) {
-              message = `[事实] 你已全量读 ${path} ${fullReadCount} 次，均未采用 offset/limit 续读建议。判定为严重退化，强制中断。请基于已获取的信息给出结论。`
-              useAIStore.setState({ forceBreakLoop: true })
-              const repeatMeta: ToolMeta = { ...meta, shown_chars: 0, ext: { ...meta.ext, read_mode: 'repeat_blocked' } }
-              return { tool, success: true, message, summary, data: makeMetaLine(repeatMeta) }
-            }
-          }
-          // 方案 B（区间级重复真读兜底）：正常流程同区间真读第 1 次即入 segments 缓存，
-          // 重读同区间会命中区间级去重回灌（零 I/O）——能落到真读的第 2 次同区间读
-          // = 缓存未生效信号（乒乓前兆）。计数 key 含精确 (start,end)：扩区间/缩区间是
-          // 不同 key 不误伤；edit/stale 复活时计数已重置（修改后重读是合理新需求）。
-          // 第 2 次给引导不给内容（逼 AI 换区间或基于已有信息作答）；第 3 次 forceBreakLoop。
-          if (usedLineMode) {
-            const rangeCount = useAIStore.getState().bumpRangeReadCount(path, startLine, endLine)
-            if (rangeCount === 2) {
-              const segInfo = useAIStore.getState().getFileFromContext(path)
-              const readSegs = segInfo?.segments?.map(sg => `${sg.start + 1}-${sg.end}`).join(', ') ?? '（无）'
-              const blockedMsg = `[事实] 你已第 2 次真读 ${path} 的同一行段 ${startLine + 1}-${endLine}，该行段首次读取时已存入缓存且本次未命中，判定为缓存异常信号。已读行段: ${readSegs} / 共 ${totalLines} 行。本次不再返回重复内容。请基于上方历史中的该行段内容作答，或改用 read_file offset/limit 读取未读行段。`
-              const repeatMeta: ToolMeta = { ...meta, shown_chars: 0, ext: { ...meta.ext, read_mode: 'repeat_blocked' } }
-              return { tool, success: true, message: blockedMsg, summary, data: makeMetaLine(repeatMeta) }
-            }
-            if (rangeCount >= 3) {
-              useAIStore.setState({ forceBreakLoop: true })
-              const blockedMsg = `[事实] 你已第 ${rangeCount} 次真读 ${path} 的同一行段 ${startLine + 1}-${endLine}，判定为严重退化，强制中断。请基于已获取的信息给出结论。`
-              const repeatMeta: ToolMeta = { ...meta, shown_chars: 0, ext: { ...meta.ext, read_mode: 'repeat_blocked' } }
-              return { tool, success: true, message: blockedMsg, summary, data: makeMetaLine(repeatMeta) }
-            }
+            useAIStore.getState().bumpFullReadCount(path)
           }
           const dataWithMeta = slicedContent
             ? makeMetaLine(meta) + '\n' + slicedContent

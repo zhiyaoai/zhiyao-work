@@ -1,13 +1,15 @@
 /**
  * AI 工具调用系统（Tool Use / ReAct Loop）
  *
- * 支持两种 AI 输出格式：
- * 1. JSON 格式：{"tool":"create_file","args":{"path":"...","content":"..."}}
- * 2. 函数调用格式：create_file(path="...", content="...")
+ * 工具调用统一走原生 function calling（FC）：模型经 tools schema 发出 tool_calls，
+ * parseStructuredToolCalls 解析。文本标签协议（<tool_call> 正则解析）已于 2026-11
+ * P0-2 砍除——标签协议存在静默失败（fenced 代码块变体解析不出时调用被丢弃，
+ * AI 误以为已执行）且所有循环守卫按 FC 校准，文本轨处于半失修状态。
+ * supports_fc=false 的模型由服务端清空 tools，自然降级为无工具纯对话。
  *
  * 同时处理 <think>...</think> 思考标签。
  *
- * 第六十二轮 B 批拆分：本文件保留解析层（parseToolCalls / parseStructuredToolCalls）、
+ * 第六十二轮 B 批拆分：本文件保留解析层（parseStructuredToolCalls）、
  * 参数校验层（validateToolArgs / normalizeToolArgs）与分发入口（executeOne）；
  * 46 个工具的 case 实现按后台管理 7 组迁至 lib/tools/handlers/（哪个工具出问题修哪个文件），
  * 共享类型与助手在 lib/tools/shared.ts，命令分级审批在 lib/tools/commandApproval.ts，
@@ -20,9 +22,6 @@ import { useAuthStore } from '@/store/useAuthStore'
 // useAIStore ← '@/lib/tools' 既有依赖方向不变（它 import 本模块），此处取的是模块级纯函数
 // （不触发 store 初始化），与 useAuthStore 的既有引用同构，无循环初始化风险
 import { getMcpToolSchema, useAIStore } from '@/store/useAIStore'
-// P3B（gap-roadmap）：worktree 隔离路由——resolveSlot 按 activeTaskId 查隔离 handle
-// （worktree.ts 仅依赖 useAppStore，无循环）
-import { getIsolatedHandle } from '@/lib/worktree'
 import { API_BASE_URL } from '@/config/app'
 import { toolTraceBegin, toolTraceEvent, type ToolTrace } from '@/lib/toolTrace'
 import type { AppMode, FileChange, FileNode } from '@/types'
@@ -30,7 +29,8 @@ import { debugLog, failResult, makeMetaLine, type ToolCall, type ToolResult, typ
 import { TIMEOUTS } from '@/lib/constants'
 import { TOOL_HANDLERS } from '@/lib/tools/handlers'
 import { browserQuickElements } from '@/lib/tools/handlers/browser'
-import { resolveMcpServerId } from '@/lib/tools/mcpServers'
+import { resolveLocalMcpServer, localMcpCallTool } from '@/lib/mcpLocal'
+import { refreshLocalMcpServers as refreshLocalMcpServersImpl } from '@/lib/mcpLocal'
 
 // B 批迁出公共件的 re-export：外部引用方（useAIStore / useAppStore / AIPanel /
 // CommandApprovalCard / McpSettingsTab）的 '@/lib/tools' 入口保持不变
@@ -38,383 +38,9 @@ export { debugLog } from '@/lib/tools/shared'
 export { type ToolCall, type ToolResult, type ToolMeta } from '@/lib/tools/shared'
 export { classifyCommand } from '@/lib/tools/commandApproval'
 export { refreshMcpServersCache } from '@/lib/tools/mcpServers'
+export { refreshLocalMcpServers, localMcpConnect, localMcpClose, localMcpCallTool, loadLocalMcpSchemas, resolveLocalMcpServer } from '@/lib/mcpLocal'
 export { resetSearchCodebaseFlag } from '@/lib/tools/handlers/fileOps'
 
-// ============ 解析器 ============
-
-/**
- * 从 AI 回复文本中解析工具调用
- * 不依赖闭合标签，使用平衡括号提取内容
- * failedExtractions（可选）：收集"标签存在但提取失败"的原始片段，由调用方回传 AI 自纠
- */
-export function parseToolCalls(text: string, failedExtractions?: string[]): ToolCall[] {
-  const calls: ToolCall[] = []
-  const seen = new Set<string>()  // 去重：tool + args 的序列化
-
-  // 方式1：找到所有 <tool_call> 开头标签，提取后面的内容
-  const openTag = '<tool_call>'
-  let searchPos = 0
-  while (true) {
-    const idx = text.indexOf(openTag, searchPos)
-    if (idx === -1) break
-    const contentStart = idx + openTag.length
-
-    // 尝试提取 JSON 或函数调用（不依赖闭合标签）
-    const call = extractToolContent(text, contentStart)
-    if (call) {
-      // 去重：序列化 tool + args，跳过重复调用
-      const sig = `${call.tool}:${JSON.stringify(call.args)}`
-      if (!seen.has(sig)) {
-        calls.push(call)
-        seen.add(sig)
-        debugLog(`[ToolCall] 解析成功: ${call.tool}`, call.args.path ?? call.args.command ?? '')
-      }
-      // 推进到内容之后，避免重复匹配同一标签
-      searchPos = contentStart + 1
-    } else {
-      // w1-6：标签存在但提取失败 → 收集片段回传 AI 修正（空标签/紧跟闭合标签的不算失败）
-      const after = text.slice(contentStart).trim()
-      if (failedExtractions && after.length > 0 && !after.startsWith('</tool_call>')) {
-        failedExtractions.push(after.slice(0, 300))
-      }
-      searchPos = contentStart
-    }
-  }
-
-  // 方式2：匹配 ```tool 代码块
-  const codeBlockRegex = /```tool\s*([\s\S]*?)```/g
-  let match: RegExpExecArray | null
-  while ((match = codeBlockRegex.exec(text)) !== null) {
-    const call = extractToolContent(match[1], 0)
-    if (call) {
-      const sig = `${call.tool}:${JSON.stringify(call.args)}`
-      if (!seen.has(sig)) {
-        calls.push(call)
-        seen.add(sig)
-        debugLog(`[ToolCall] 代码块解析成功: ${call.tool}`)
-      }
-    } else if (failedExtractions && match[1].trim().length > 0) {
-      // w1-6：代码块内容非空但解析失败 → 收集
-      failedExtractions.push(match[1].trim().slice(0, 300))
-    }
-  }
-
-  // 方式3：无标签时直接尝试匹配已知工具函数调用
-  if (calls.length === 0) {
-    // P2 修复（2026-09，C-3）：knownTools 从 TOOL_HANDLERS 动态派生（原硬编码 13 个，
-    // 后加的 browser_*/canvas_* 等 35 个工具不享受无标签兜底解析）
-    const knownTools = Object.keys(TOOL_HANDLERS)
-    for (const t of knownTools) {
-      const fnIdx = text.indexOf(t + '(')
-      if (fnIdx !== -1) {
-        const call = extractToolContent(text, fnIdx)
-        if (call) {
-          const sig = `${call.tool}:${JSON.stringify(call.args)}`
-          if (!seen.has(sig)) {
-            calls.push(call)
-            seen.add(sig)
-            debugLog(`[ToolCall] 无标签匹配成功: ${call.tool}`)
-          }
-        }
-      }
-    }
-  }
-
-  return calls
-}
-
-/**
- * 从指定位置提取工具调用内容（不依赖闭合标签）
- * 支持三种 AI 输出格式：
- * 1. JSON 格式：{"tool":"create_file","args":{"path":"...","content":"..."}}
- * 2. 函数调用格式：create_file(path="...", content="...")
- * 3. 工具名+JSON 参数格式：create_file\n{"path":"...","content":"..."}
- */
-function extractToolContent(text: string, start: number): ToolCall | null {
-  // 跳过空白和换行
-  let i = start
-  while (i < text.length && /\s/.test(text[i])) i++
-
-  if (i >= text.length) return null
-
-  // 格式1：JSON 格式 { "tool": "...", "args": {...} }
-  if (text[i] === '{') {
-    const jsonEnd = findBalanced(text, i, '{', '}')
-    if (jsonEnd !== -1) {
-      // 正常情况：JSON 完整
-      const jsonStr = text.slice(i, jsonEnd + 1)
-      try {
-        const json = JSON.parse(jsonStr)
-        if (json && typeof json.tool === 'string' && typeof json.args === 'object') {
-          const args: Record<string, string> = {}
-          for (const [k, v] of Object.entries(json.args)) {
-            if (typeof v === 'string') {
-              args[k] = v
-            } else if (Array.isArray(v) || (typeof v === 'object' && v !== null)) {
-              // 数组和对象用 JSON.stringify 保持结构，避免 String() 把数组变成逗号分隔字符串
-              args[k] = JSON.stringify(v)
-            } else {
-              args[k] = String(v)
-            }
-          }
-          return { tool: json.tool, args }
-        }
-      } catch (e) {
-        console.error('[ToolCall] JSON 解析失败:', e, '前200字符:', jsonStr.slice(0, 200))
-      }
-    } else {
-      // 截断容错：JSON 不完整（缺少闭合括号），尝试自动补全
-      const partial = text.slice(i).trim()
-      for (let n = 1; n <= 5; n++) {
-        try {
-          const json = JSON.parse(partial + '}'.repeat(n))
-          if (json && typeof json.tool === 'string' && typeof json.args === 'object') {
-            console.warn(`[ToolCall] JSON 被截断，自动补全 ${n} 个 '}' 后解析成功: ${json.tool}`)
-            const args: Record<string, string> = {}
-            for (const [k, v] of Object.entries(json.args)) {
-              args[k] = typeof v === 'string' ? v : String(v)
-            }
-            return { tool: json.tool, args }
-          }
-        } catch {
-          // 继续尝试更多闭合括号
-        }
-      }
-      console.warn('[ToolCall] JSON 被截断且无法自动补全，内容:', partial.slice(0, 200))
-    }
-  }
-
-  // 格式2：函数调用 tool_name(...)
-  const fnMatch = text.slice(i).match(/^(\w+)\s*\(/)
-  if (fnMatch) {
-    const tool = fnMatch[1]
-    const parenStart = i + fnMatch[0].length - 1  // 指向 '('
-    const parenEnd = findBalanced(text, parenStart, '(', ')')
-    if (parenEnd !== -1) {
-      const argsStr = text.slice(parenStart + 1, parenEnd)
-      const args = parseArgs(argsStr)
-      if (Object.keys(args).length > 0) {
-        return { tool, args }
-      }
-    }
-  }
-
-  // 格式3：工具名 + 可选 args: 前缀 + JSON 参数（统一匹配）
-  // 覆盖 AI 输出的所有变体：
-  //   read_file\n{"path":"index.html"}            — 换行 + JSON
-  //   read_file{"path":"index.html"}              — 紧贴 JSON
-  //   read_file\nargs:{"path":"index.html"}       — 换行 + args: + JSON
-  //   read_file args: {"path":"index.html"}       — 空格 + args: + JSON
-  //   read_file\nargs: {"path":"index.html"}      — 换行 + args: (带空格) + JSON
-  const nameJsonMatch = text.slice(i).match(/^(\w+)\s*(?:args\s*:\s*)?\{/)
-  if (nameJsonMatch) {
-    const tool = nameJsonMatch[1]
-    const jsonStart = i + nameJsonMatch[0].length - 1  // 指向 '{'
-    return tryParseJsonArgs(text, jsonStart, tool, '格式3')
-  }
-
-  // 格式4：纯工具名无参数（容错：AI 误把工具名直接放在标签内）
-  // 覆盖无参数工具调用的所有畸形变体：
-  //   <tool_call>list_directory</arg_value></tool_call>   — 误加闭合标签
-  //   <tool_call>list_directory</tool_call>               — 只有工具名 + 闭合标签
-  //   <tool_call>list_directory                           — 工具名后直接到末尾
-  //   <tool_call>list_directory\n                         — 工具名后换行
-  // 工具名后跟 </arg_value>、</tool_call>、换行或 EOF 时，视为无参数调用
-  const nameOnlyMatch = text.slice(i).match(/^([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:<\/arg_value>)?\s*(?:<\/tool_call>|[\r\n]|$)/)
-  if (nameOnlyMatch) {
-    const tool = nameOnlyMatch[1]
-    debugLog(`[ToolCall] 无参数调用容错: ${tool}`)
-    return { tool, args: {} }
-  }
-
-  return null
-}
-
-/** 找到平衡的闭合括号位置（处理字符串内的括号） */
-function findBalanced(text: string, start: number, open: string, close: string): number {
-  let depth = 0
-  let i = start
-  let inString = false
-  let stringChar = ''
-
-  while (i < text.length) {
-    const ch = text[i]
-
-    if (inString) {
-      if (ch === '\\' && i + 1 < text.length) {
-        i += 2  // 跳过转义字符
-        continue
-      }
-      if (ch === stringChar) {
-        inString = false
-      }
-      i++
-      continue
-    }
-
-    if (ch === '"' || ch === "'") {
-      inString = true
-      stringChar = ch
-      i++
-      continue
-    }
-
-    if (ch === open) depth++
-    else if (ch === close) {
-      depth--
-      if (depth === 0) return i
-    }
-    i++
-  }
-
-  return -1  // 未找到平衡闭合
-}
-
-/**
- * 从 jsonStart 位置开始解析 JSON 参数对象，含截断容错。
- * 支持扁平结构 {"path":"x"} 和嵌套结构 {"args":{"path":"x"}}。
- */
-function tryParseJsonArgs(text: string, jsonStart: number, tool: string, logLabel: string): ToolCall | null {
-  const jsonEnd = findBalanced(text, jsonStart, '{', '}')
-  if (jsonEnd !== -1) {
-    const jsonStr = text.slice(jsonStart, jsonEnd + 1)
-    try {
-      const jsonArgs = JSON.parse(jsonStr)
-      if (jsonArgs && typeof jsonArgs === 'object') {
-        const rawArgs = jsonArgs.args && typeof jsonArgs.args === 'object' ? jsonArgs.args : jsonArgs
-        const args: Record<string, string> = {}
-        for (const [k, v] of Object.entries(rawArgs)) {
-          if (typeof v === 'string') {
-            args[k] = v
-          } else if (Array.isArray(v) || (typeof v === 'object' && v !== null)) {
-            args[k] = JSON.stringify(v)
-          } else {
-            args[k] = String(v)
-          }
-        }
-        if (Object.keys(args).length > 0) {
-          debugLog(`[ToolCall] ${logLabel} 解析成功: ${tool}`, args)
-          return { tool, args }
-        }
-      }
-    } catch (e) {
-      console.error(`[ToolCall] ${logLabel} JSON 解析失败:`, e, '内容:', jsonStr.slice(0, 200))
-    }
-  } else {
-    // 截断容错：JSON 不完整，尝试自动补全
-    const partial = text.slice(jsonStart).trim()
-    for (let n = 1; n <= 5; n++) {
-      try {
-        const jsonArgs = JSON.parse(partial + '}'.repeat(n))
-        if (jsonArgs && typeof jsonArgs === 'object') {
-          const rawArgs = jsonArgs.args && typeof jsonArgs.args === 'object' ? jsonArgs.args : jsonArgs
-          const args: Record<string, string> = {}
-          for (const [k, v] of Object.entries(rawArgs)) {
-            if (typeof v === 'string') {
-              args[k] = v
-            } else if (Array.isArray(v) || (typeof v === 'object' && v !== null)) {
-              args[k] = JSON.stringify(v)
-            } else {
-              args[k] = String(v)
-            }
-          }
-          if (Object.keys(args).length > 0) {
-            console.warn(`[ToolCall] ${logLabel} JSON 被截断，自动补全 ${n} 个 '}' 后解析成功: ${tool}`)
-            return { tool, args }
-          }
-        }
-      } catch {
-        // 继续尝试
-      }
-    }
-  }
-  return null
-}
-
-/** 逐字符解析函数参数，正确处理转义引号 */
-function parseArgs(argsStr: string): Record<string, string> {
-  const args: Record<string, string> = {}
-  let i = 0
-
-  while (i < argsStr.length) {
-    // 跳过空白和逗号
-    while (i < argsStr.length && /[\s,]/.test(argsStr[i])) i++
-    if (i >= argsStr.length) break
-
-    // 提取参数名
-    let keyStart = i
-    while (i < argsStr.length && /[\w.]/.test(argsStr[i])) i++
-    const key = argsStr.slice(keyStart, i)
-    if (!key) break
-
-    // 跳过空格和等号
-    while (i < argsStr.length && /[\s=]/.test(argsStr[i])) i++
-
-    // 提取参数值
-    let value = ''
-    if (argsStr[i] === '"') {
-      // 双引号字符串，处理转义
-      i++ // 跳过开引号
-      while (i < argsStr.length) {
-        if (argsStr[i] === '\\' && i + 1 < argsStr.length) {
-          const next = argsStr[i + 1]
-          if (next === '"') { value += '"'; i += 2; continue }
-          if (next === 'n') { value += '\n'; i += 2; continue }
-          if (next === 't') { value += '\t'; i += 2; continue }
-          if (next === '\\') { value += '\\'; i += 2; continue }
-          if (next === '/') { value += '/'; i += 2; continue }
-          // 其他转义保留原样
-          value += argsStr[i] + next
-          i += 2
-        } else if (argsStr[i] === '"') {
-          i++ // 跳过闭引号
-          break
-        } else {
-          value += argsStr[i]
-          i++
-        }
-      }
-    } else if (argsStr[i] === "'") {
-      // 单引号字符串
-      i++
-      while (i < argsStr.length && argsStr[i] !== "'") {
-        value += argsStr[i]
-        i++
-      }
-      i++
-    } else {
-      // 无引号，读到逗号或结尾
-      while (i < argsStr.length && argsStr[i] !== ',') {
-        value += argsStr[i]
-        i++
-      }
-      value = value.trim()
-    }
-
-    if (key) args[key] = value
-  }
-
-  return args
-}
-
-// ============ 文本清理 ============
-
-/**
- * 从回复文本中移除工具调用标签和思考标签，只保留可见文本
- * 不依赖精确的闭合标签，兼容 AI 输出的各种变体
- */
-export function stripToolCalls(text: string): string {
-  return text
-    // 移除 <tool_call> 到任意闭合标签（</tool_call>, </arg_value>, </think>）或行尾
-    .replace(/<tool_call>[\s\S]*?(?:<\/(?:tool_call|arg_value|think)>|$)/g, '')
-    // 移除代码块工具调用
-    .replace(/```tool\s*[\s\S]*?```/g, '')
-    // 移除 <think>...</think>
-    .replace(/<think>[\s\S]*?<\/think>/g, '')
-    // 移除残留的标签
-    .replace(/<\/?(?:tool_call|arg_value|think)>/g, '')
-    .trim()
-}
 
 /**
  * 提取思考过程（<think>...</think> 标签内容）
@@ -823,6 +449,102 @@ function validateToolArgs(tool: string, args: Record<string, unknown>, mode?: Ap
 }
 
 /**
+ * B0-1 大工具结果落盘阈值（20261102 PRD §4）：read_file / parse_document 的
+ * 全量读结果超过此字符数 → 完整内容落盘，主上下文只留摘要（首尾各 30 行 + 续读指引）。
+ * 对标 Claude Code bash 输出 30K 落盘量级；16K ≈ 4-5K token，单条工具结果主上下文上限
+ * 从 60000 压到 ≤16000（含行号前缀），实测 input 轮次涨幅 122% 的主因治理。
+ * 只作用于这两个 60000 上限的大头：run_command 12000 / web_search 8000 /
+ * list_directory 5000 现有上限不动（阈值低于它们会造成"永不落盘"逻辑漏洞，
+ * 且高频小输出落盘反而增加续读往返成本）。
+ */
+const DISK_THRESHOLD = 16000
+/** 落盘摘要保留的首/尾行数 */
+const DISK_PREVIEW_LINES = 30
+/** 落盘文件名 hash 输入的基数（简单可复现散列，非加密用途） */
+function _hashStr(s: string): string {
+  let h = 5381
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0
+  return h.toString(36)
+}
+
+/** 判定工具结果是否应走落盘闸：
+ *  - 工具限 read_file / parse_document
+ *  - 结果成功且带 data
+ *  - read_file 精读豁免：显式带 offset/limit 的调用（结果自然小于阈值，且是用户/AI
+ *    明确要读的目标段）不落盘——即使结果意外超阈值也照常内联（续读场景内容连续性优先）
+ *  - parse_document 无 offset 语义（max_rows 截断在解析层）——超阈值即落盘 */
+export function shouldDiskGate(call: ToolCall, result: ToolResult): boolean {
+  if (result.tool !== 'read_file' && result.tool !== 'parse_document') return false
+  if (!result.success || !result.data) return false
+  if (result.data.length <= DISK_THRESHOLD) return false
+  if (result.tool === 'read_file') {
+    // 精读豁免：带 offset 或 limit 的 read_file 是分段续读（含落盘文件自身的续读）
+    const off = call.args.offset ?? call.args.line_offset
+    const lim = call.args.limit ?? call.args.line_limit
+    if (off !== undefined || lim !== undefined) return false
+  }
+  return true
+}
+
+/** 落盘闸执行：完整 data 落盘，返回替换后的摘要结果。
+ *  摘要 = meta 行（原样保留）+ 首尾各 30 行预览 + 落盘路径 + 续读指引。
+ *  落盘失败静默返回原结果（退化为旧 60000 截断行为，不阻塞工具链路）。
+ *  meta 的 ext 注入 disk_archived 供前端/老化层识别（shown_chars 更新为预览长度）。 */
+export async function applyDiskThresholdGate(call: ToolCall, result: ToolResult): Promise<ToolResult> {
+  try {
+    if (!shouldDiskGate(call, result)) return result
+    const proj = useAppStore.getState().project
+    if (!proj) return result // 无项目句柄（纯浏览器模式）无落盘通道——退化旧行为
+
+    const data = result.data!
+    const lines = data.split('\n')
+    // 第 1 行是 <meta> 头（makeMetaLine 约定），正文从第 2 行起
+    const metaLine = lines[0].startsWith('<meta>') ? lines[0] : ''
+    const bodyStart = metaLine ? 1 : 0
+    const body = lines.slice(bodyStart)
+    if (body.length <= DISK_PREVIEW_LINES * 2 + 4) return result // 行数不多只是行长——落盘无收益
+
+    const hashInput = `${result.tool}|${JSON.stringify(call.args)}|${Date.now().toString(36)}`
+    const rel = `.zywork/tmp/tool-results/${result.tool}-${_hashStr(hashInput)}.txt`
+    await proj.writeFile(rel, data)
+
+    const head = body.slice(0, DISK_PREVIEW_LINES)
+    const tail = body.slice(-DISK_PREVIEW_LINES)
+    const headStart = bodyStart // 行号锚：第 i 行的原始行号（1-based 全文行号）
+    const omitted = body.length - DISK_PREVIEW_LINES * 2
+    // 原始行号标注（与 read_file 的 <L N> 前缀呼应，AI 可直接换算续读 offset）
+    const numHead = head.map((ln, i) => `<L ${headStart + i + 1}> ${ln}`)
+    const tailStart = body.length - DISK_PREVIEW_LINES
+    const numTail = tail.map((ln, i) => `<L ${tailStart + i + 1}> ${ln}`)
+
+    // meta 行更新：ext 注入 disk_archived（前端可识别；老化层 B1 可指向落盘路径）
+    let newMetaLine = metaLine
+    if (metaLine) {
+      try {
+        const meta: ToolMeta = JSON.parse(metaLine.slice('<meta>'.length, -'</meta>'.length))
+        meta.ext = { ...(meta.ext ?? {}), disk_archived: { path: rel, total_chars: data.length, preview_chars: head.join('\n').length + tail.join('\n').length } }
+        meta.shown_chars = head.join('\n').length + tail.join('\n').length
+        newMetaLine = '<meta>' + JSON.stringify(meta) + '</meta>'
+      } catch { /* meta 解析失败：原样保留旧 meta 行 */ }
+    }
+
+    const preview = [
+      newMetaLine,
+      ...numHead,
+      `... (中间省略 ${omitted} 行；完整内容已落盘 ${rel}) ...`,
+      ...numTail,
+      `[落盘指引] 完整结果共 ${body.length} 行已存档为 ${rel}。需要中间省略部分时用 read_file(${rel}, offset=行号, limit=段长) 续读（命中缓存零 I/O），不要对源文件重新全量读取。`,
+    ].join('\n')
+
+    debugLog(`[B0-1 落盘闸] ${result.tool} 结果 ${data.length} 字符超阈值 ${DISK_THRESHOLD}，已落盘 ${rel}，主上下文只留 ${preview.length} 字符摘要`)
+    return { ...result, data: preview }
+  } catch {
+    // 落盘失败（只读目录/无权限）：退化为旧截断行为，不阻塞工具结果返回
+    return result
+  }
+}
+
+/**
  * 工具执行统一入口（观测 + 兜底包装）：
  * - 每次调用开 console 分组（args 全貌 + 链路节点 + 成败），报错时控制台直接可定位
  * - 顶层 catch 兜底：case 分支外的异步异常（如 createBinaryFile 在部分 case 的 try 块之外）
@@ -832,8 +554,13 @@ export async function executeOne(call: ToolCall, streamMode?: AppMode, signal?: 
   const t = toolTraceBegin(call.tool, call.args, streamMode)
   try {
     const result = await executeOneInner(call, streamMode, signal, t)
-    t.done(result.success, result.message)
-    return result
+    // B0-1 大工具结果落盘闸（20261102 PRD §4）：read_file/parse_document 无 offset 的
+    // 全量读结果 >16000 字符 → 完整内容落盘 .zywork/tmp/tool-results/，主上下文只留
+    // meta + 首尾各 30 行 + 落盘路径 + 续读指引（对标 Claude Code BASH_MAX_OUTPUT_LENGTH）。
+    // 落盘失败静默退化为旧截断行为（不阻塞工具结果返回）
+    const gated = await applyDiskThresholdGate(call, result)
+    t.done(gated.success, gated.message)
+    return gated
   } catch (e) {
     const message = `工具执行内部异常: ${e instanceof Error ? e.message : String(e)}`
     t.done(false, message)
@@ -921,16 +648,9 @@ async function executeOneInner(call: ToolCall, streamMode: AppMode | undefined, 
   // 需路由到发起模式而非当前前台模式，避免后台 AI 改动落到前台模式的项目/缓存。
   // 批次 D 收敛：mode 恒 'canvas'，streamMode 只可能等于 st.mode（前台的唯一模式）——
   // 分离缓存的多 slot 已删，此函数保留为直取顶层状态的薄封装。
-  // P3B（gap-roadmap）：当前任务登记了 worktree 隔离 handle 时，project 替换为
-  // 隔离 handle——隔离任务的文件读写全部落在 .zycode/worktrees/<taskId> 内，
-  // 主工作区零改动（合流走 WorktreeMergeCard）。
   const resolveSlot = () => {
     const st = useAppStore.getState()
-    let project = st.project
-    // 隔离路由：worktree.ts 无反向依赖（仅依赖 useAppStore），静态 import 无循环
-    const isolated = getIsolatedHandle(useAIStore.getState().activeTaskId)
-    if (isolated) project = isolated
-    return { fileContents: st.fileContents, project, isGitRepo: st.isGitRepo }
+    return { fileContents: st.fileContents, project: st.project, isGitRepo: st.isGitRepo }
   }
 
   // 解析项目树：无项目时降级到默认工作目录扫描（fallback cwd + readTree 兜底），
@@ -1012,43 +732,24 @@ async function executeOneInner(call: ToolCall, streamMode: AppMode | undefined, 
         const toolName = rest.slice(sepIdx + 2)
 
         try {
-          // 查找 server_id（带 60 秒缓存）
-          const serverId = await resolveMcpServerId(serverName)
-          if (!serverId) {
+          // 本地直连（2026-10-30 架构改造）：按名称解析服务器配置 → Electron 主进程
+          // 直连调用（SSE/Streamable/stdio 三传输），不再经云端后端转发
+          const server = await resolveLocalMcpServer(serverName)
+          if (!server) {
             return failResult({
               tool, target: tool, category: 'not_found', err_code: 'E_UNKNOWN_TOOL',
               message: `未找到启用的 MCP 服务器: ${serverName}（请在设置 → MCP 服务器中检查）`, summary,
             })
           }
 
-          const token = useAuthStore.getState().token
-          const _timeoutCtrl = new AbortController()
-          // P1 修复（2026-09）：超时 30s → 120s——爬虫/批量查询类 MCP 工具常超 30s，
-          // 固定 30s 会导致大量本可成功的调用被误判为失败
-          const _timeoutTimer = setTimeout(() => _timeoutCtrl.abort(), TIMEOUTS.TOOL_CALL_SLOW)
-          const res = await fetch(`${API_BASE_URL}/api/client/mcp/call_tool`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              ...(token ? { Authorization: `Bearer ${token}` } : {}),
-            },
-            body: JSON.stringify({
-              server_id: serverId,
-              tool_name: toolName,
-              arguments: args,
-            }),
-            signal: _timeoutCtrl.signal,
-          })
-          clearTimeout(_timeoutTimer)
+          const res = await localMcpCallTool(server, toolName, args as Record<string, unknown>)
           if (!res.ok) {
-            const errText = await res.text().catch(() => '')
             return failResult({
               tool, target: tool, category: 'error', err_code: 'E_UNKNOWN',
-              message: `MCP 工具调用失败 (${res.status}): ${errText.slice(0, 200)}`, summary,
+              message: `MCP 工具调用失败: ${res.error ?? '未知错误'}`, summary,
             })
           }
-          const json = await res.json()
-          const result = json?.data?.result ?? {}
+          const result = res.result ?? {}
           // 把 MCP 结果序列化给 AI 看
           // P1 修复（2026-09）：截断时在 meta 中标记 E_MCP_TRUNCATED（success 仍为 true，
           // 结果部分可用），让模型知道内容被截断、可缩小范围重新查询；不再静默丢尾
@@ -1091,40 +792,6 @@ async function executeOneInner(call: ToolCall, streamMode: AppMode | undefined, 
 
 // P2 修复（2026-09，C-2）：executeTools 为死代码（全仓无调用方）——串行执行且不传
 // streamMode/审批路由，与 executeToolBatch 语义不一致，误用会绕过画板桥接，删除。
-
-/** 将工具执行结果格式化为反馈消息
- *
- * L1 结构（每个 tool_result）：
- *   ✅/❌ message（陈述语气，只含事实）
- *   <result_data>
- *     <meta>{...ToolMeta...}</meta>         ← 始终第 1 行，JSON 纯事实
- *     可视化内容（文件原文带 <L N> 行号 / stdout 代码块 等）
- *   </result_data>
- *   <diff>...（edit_file 专用）</diff>
- *
- * 注意：L3 层的「操作偏好/建议」只写在 TOOL_DEFINITIONS（System Prompt）中，
- *       不在此处逐结果重复，也不使用祈使句。
- *
- * 按工具类型区分截断长度（平衡上下文消耗与信息完整性）：
- *   read_file:            60000 字符（与工具层 MAX_READ=50000 对齐 + meta/行号前缀余量）
- *   run_command:          12000 字符
- *   list_directory:        5000 字符
- *   其他:                  3000 字符
- *
- * 注：read_file 不二次截断到 12000——旧值会制造 meta(has_more=false, shown_chars=24532)
- * 与 result_data(前 12000 已显示) 的矛盾。AI 据矛盾信号正确推断"没看全"→ 续读 offset →
- * 续读又不查缓存 → 真读磁盘 → 又被截断 → 消息老化失忆 → 死循环（烧 70 万 token）。
- * 工具层 MAX_READ 已控制单次读取上限，此处不应再二次截断制造矛盾。完整内容由
- * ageSingleToolResult 在消息老化时统一压缩，分工清晰：工具层管读取上限，老化层管体积。
- */
-export function formatToolResults(results: ToolResult[]): string {
-  const parts = results.map((r) => formatSingleToolResult(r))
-  // 结尾提示：陈述语气，不加"请 XXX"
-  const foot = results.length > 1
-    ? `\n(以上 ${results.length} 条工具结果均包含 <meta> 头；has_more / err_code / next_offset 等结构化字段位于 <meta> JSON 内。)`
-    : `\n(本条工具结果包含 <meta> 头；has_more / err_code / next_offset 等结构化字段位于 <meta> JSON 内。)`
-  return `<tool_results>\n${parts.join('\n')}\n</tool_results>${foot}`
-}
 
 /** FC 模式专用：格式化单个工具结果（无 <tool_results> 外层包裹）
  * 用于原生 function calling 的 tool role 消息，content 更简洁 */
@@ -1188,7 +855,8 @@ function formatSingleToolResult(r: ToolResult): string {
 
 // W4-1 拆分：工具定义层已迁出到 lib/tools/definitions.ts（纯数据、零依赖）
 // 此处 re-export 保持 '@/lib/tools' 对外接口不变（useAIStore / llm 等引用方无需改动）
-export { TOOL_DEFINITIONS, getToolsSchema, getToolCatalog, type ToolSchema, type ToolCatalogGroup } from '@/lib/tools/definitions'
+// P0-2（2026-11）：TOOL_DEFINITIONS（文本协议全量工具表）随文本协议砍除而删除
+export { getToolsSchema, getToolCatalog, type ToolSchema, type ToolCatalogGroup } from '@/lib/tools/definitions'
 import { getToolsSchema } from '@/lib/tools/definitions'
 
 /** 后端 SSE 返回的结构化 tool_call（OpenAI 格式） */

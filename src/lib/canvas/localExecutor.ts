@@ -16,7 +16,6 @@ import type { Node, Edge } from '@xyflow/react'
 import { API_BASE_URL } from '@/config/app'
 import { useBoardStore } from '@/store/useBoardStore'
 import { useAuthStore } from '@/store/useAuthStore'
-import { useSettingsStore } from '@/store/useSettingsStore'
 import { useAppStore } from '@/store/useAppStore'
 import { safeRootPath } from '@/lib/fs'
 
@@ -26,8 +25,13 @@ import { safeRootPath } from '@/lib/fs'
 interface NodeOutput {
   node_type: string
   title?: string
+  /** 展示 URL（zyfile:// 或公开远程；代理/鉴权 URL 下载失败时为空） */
   output_url?: string
   output_urls?: string[]
+  /** 原始产物 URL（含代理签名 URL）——下游回源/重试用（2026-11-02 修订 5+8：
+   *  zyfile:// 展示 URL 对下游不可 fetch，回源要 HTTP 源） */
+  remote_output_url?: string | null
+  remote_output_urls?: string[]
   local_path?: string | null
   local_paths?: (string | null)[]
   plain_text?: string | null
@@ -89,15 +93,72 @@ export function isLocalExecutorAvailable(): boolean {
 
 /**
  * 下载网关产物 URL 到 design/assets/ 并写盘，返回 "design/assets/<filename>"。
- * 网关为公网地址（桌面端直连可达，与服务器同一可达域），单路直连。
+ * 三形态路由（2026-11-02 修订 5/8）：
+ * 1. /api/ 开头（服务端签名代理 URL，如 asset-proxy）——拼 API_BASE_URL + 登录
+ *    Bearer；DEV 模式 API_BASE_URL 为空串（相对路径走 Vite 代理）→ **渲染层
+ *    fetch**（Node fetch 只认绝对 URL，主进程会 Failed to parse URL）；生产
+ *    非空 → 主进程 llm:downloadAsset（大文件走主进程，避免渲染层内存压力）。
+ * 2. 普通网关 URL + authHeaders（平台 Key 禁下发、BYOK 鉴权端点）→ 主进程
+ *    llm:downloadAsset 带鉴权头（渲染层 fetch 会被 CORS 拦的网关端点）。
+ * 3. 普通公开 URL → 渲染层 fetch 直连（原路径）。
  * 失败返回 null 并 console.error 记录原因（调用方容错，但错误可观测——
  * 静默吞错曾导致「生成成功但图片不落盘不显示」无迹可查）。
  */
-async function downloadAsset(url: string, nodeType: string): Promise<string | null> {
+async function downloadAsset(
+  url: string,
+  nodeType: string,
+  authHeaders?: Record<string, string>,
+): Promise<string | null> {
   const project = useAppStore.getState().project
   const rootPath = safeRootPath(project)
   if (!rootPath || !url) return null
+
+  /** 主进程下载（大文件/鉴权端点）：llm:downloadAsset 返回 base64 分块写盘 */
+  const viaMain = async (absUrl: string, headers?: Record<string, string>): Promise<string | null> => {
+    const api = (window as unknown as {
+      desktopAPI?: { llmDownloadAsset?: (cfg: { url: string; authHeaders?: Record<string, string> }) => Promise<{ ok: boolean; base64?: string; status?: number; error?: string }> }
+    }).desktopAPI
+    if (!api?.llmDownloadAsset) return null
+    const r = await api.llmDownloadAsset({ url: absUrl, authHeaders: headers })
+    if (!r.ok || !r.base64) {
+      console.error('[localExecutor] 下载落盘失败:', url.slice(0, 120), r.error ?? `HTTP ${r.status ?? '?'}`)
+      return null
+    }
+    const ext = nodeType === 'video' ? '.mp4' : nodeType === 'audio' ? '.mp3' : '.png'
+    const rel = `design/assets/${nodeType}_${hex8()}${ext}`
+    await desktop()!.writeFileBase64(rootPath, rel, r.base64)
+    return rel
+  }
+
   try {
+    // 形态 1：服务端签名代理 URL（/api/ 相对路径）
+    if (url.startsWith('/api/')) {
+      const token = useAuthStore.getState().token
+      const hdrs: Record<string, string> = { ...(token ? { Authorization: `Bearer ${token}` } : {}) }
+      if (API_BASE_URL === '') {
+        // DEV：API_BASE_URL 空串（相对路径走 Vite 代理）→ 渲染层 fetch
+        const resp = await fetch(url, { headers: hdrs })
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+        const buf = await resp.arrayBuffer()
+        const ext = nodeType === 'video' ? '.mp4' : nodeType === 'audio' ? '.mp3' : '.png'
+        const rel = `design/assets/${nodeType}_${hex8()}${ext}`
+        const bytes = new Uint8Array(buf)
+        let bin = ''
+        const CHUNK = 0x8000
+        for (let i = 0; i < bytes.length; i += CHUNK) {
+          bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK))
+        }
+        await desktop()!.writeFileBase64(rootPath, rel, btoa(bin))
+        return rel
+      }
+      // 生产：主进程（API_BASE_URL 非空 → 绝对 URL）
+      return await viaMain(`${API_BASE_URL}${url}`, hdrs)
+    }
+    // 形态 2：鉴权网关 URL（平台模型无 Key 下发、BYOK 鉴权端点）→ 主进程带鉴权头
+    if (authHeaders) {
+      return await viaMain(url, authHeaders)
+    }
+    // 形态 3：普通公开 URL → 渲染层直连
     const resp = await fetch(url)
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
     const buf = await resp.arrayBuffer()
@@ -375,13 +436,50 @@ function topologicalLayers(nodes: Node[], edges: Edge[], executeNodeIds: string[
 
 /* ============ 云端单节点调用 ============ */
 
+/** 生成请求图片上传清单日志（2026-11-03 用户排查用）：按"顺序 + 通道 + 节点标题
+ *  + 原始路径"打控制台——必须在 toCloudInputs 转换**前**打（此时还是原始
+ *  路径/URL，肉眼可对账；转换后全是 base64 没有对账价值）。 */
+function logUploadManifest(
+  nodeType: string,
+  nodeTitle: string,
+  resolved: ResolvedInputs,
+): void {
+  const items: Array<{ order: number; kind: string; title: string; url: string }> = []
+  let order = 0
+  const push = (kind: string, title: string, url: string | null | undefined) => {
+    if (!url) return
+    order += 1
+    items.push({ order, kind, title, url })
+  }
+  // 收集顺序与 resolveNodeInputs 一致；kind 标注入通道（用户对账用）
+  push('continuity 首帧/尾帧', '', resolved.continuity_url)
+  for (const r of resolved.character_refs) push('character 角色', r.title, r.url)
+  for (const r of resolved.prop_refs) push('prop 道具', r.title, r.url)
+  for (const r of resolved.scene_refs) push('scene 场景', r.title, r.url)
+  for (const r of resolved.reference_imgs) push('reference 参考', r.title, r.url)
+  for (const r of resolved.style_refs) push('style 风格', r.title, r.url)
+  push('context 兜底图', '', resolved.image_url)
+  for (const u of resolved.image_urls) push('context 多图', '', u)
+  push('video 延长(上游视频)', '', resolved.video_url)
+
+  if (items.length === 0) return
+  console.group(
+    `%c[生成] 图片上传清单（${nodeType}·${nodeTitle || '未命名'}·共 ${items.length} 张）`,
+    'color:#0ea5e9;font-weight:bold',
+  )
+  for (const it of items) {
+    console.log(`#${it.order} [${it.kind}]${it.title ? `「${it.title}」` : ''} ${it.url}`)
+  }
+  console.groupEnd()
+}
+
 /** 调云端 /canvas/node-execute（查模型→调 API→计费），返回生成结果 URL */
 async function callCloudNodeExecute(
   node: Node,
   resolved: ResolvedInputs,
   customModels: Record<string, { model: string; base_url: string; api_key: string }>,
   signal?: AbortSignal,
-): Promise<{ ok: true; data: { output_url: string | null; output_urls: string[]; plain_text: string | null; last_frame_url: string | null; consistency_score: number } } | { ok: false; error: string }> {
+): Promise<{ ok: true; data: { output_url: string | null; output_urls: string[]; plain_text: string | null; last_frame_url: string | null; consistency_score: number; download_headers?: Record<string, string> | null } } | { ok: false; error: string }> {
   const token = useAuthStore.getState().token
   try {
     const resp = await fetch(`${API_BASE_URL}/api/client/canvas/node-execute`, {
@@ -402,12 +500,55 @@ async function callCloudNodeExecute(
       }),
       signal,
     })
+
+    // SSE 形态（2026-11-02 修订5）：分钟级任务走长连接+15s 心跳保活（旧同步
+    // HTTP 会被 nginx/Vite 代理 read timeout 掐死 → 502）。响应为
+    // text/event-stream——服务端任务完成后推一条 data JSON（含 code/data，
+    // 与旧 JSON 响应同构）；心跳为注释行（冒号开头），流读取自动忽略。
+    const ct = resp.headers.get('content-type') || ''
+    if (ct.includes('text/event-stream')) {
+      if (!resp.ok && resp.status !== 200) {
+        return { ok: false, error: `HTTP ${resp.status}` }
+      }
+      const reader = resp.body!.getReader()
+      const decoder = new TextDecoder()
+      let buf = ''
+      // 读到第一条 data: 行即终态（服务端只在完成/失败时推 data；心跳是注释行）
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buf += decoder.decode(value, { stream: true })
+        // 按行扫描：取第一个 data: 前缀行
+        const lines = buf.split('\n')
+        for (const line of lines) {
+          if (line.startsWith('data:')) {
+            const jsonStr = line.slice(5).trim()
+            try {
+              const res = JSON.parse(jsonStr)
+              if (res?.code !== 200) {
+                return { ok: false, error: res?.message || `code ${res?.code}` }
+              }
+              return { ok: true, data: res.data }
+            } catch {
+              return { ok: false, error: `SSE data 解析失败: ${jsonStr.slice(0, 120)}` }
+            }
+          }
+        }
+        buf = lines[lines.length - 1] ?? ''
+      }
+      return { ok: false, error: 'SSE 流结束但未收到结果（连接被代理断开？）' }
+    }
+
+    // 兼容旧 JSON 形态（后端未部署 SSE 版本时的过渡期）
     const res = await resp.json()
     if (!resp.ok || res?.code !== 200) {
       return { ok: false, error: res?.message || `HTTP ${resp.status}` }
     }
     return { ok: true, data: res.data }
   } catch (e) {
+    if (e instanceof Error && e.name === 'AbortError') {
+      return { ok: false, error: '已中止' }
+    }
     return { ok: false, error: e instanceof Error ? e.message : String(e) }
   }
 }
@@ -645,18 +786,10 @@ export async function executeCanvasLocal(
   const nodeOutputs = new Map<string, NodeOutput>()
   const runSet = new Set(nodeIdsToRun)
 
-  // 自定义模型直连配置（与 runGraph 的构建逻辑一致）
-  const st = useSettingsStore.getState()
+  // 自定义生成模型已退役（2026-11-03 第六十九轮）：工作流全走后台平台模型，
+  // custom_models 不再构建上报（chat BYOK 保留但与此链路无关）。服务端
+  // canvas_executor 的 custom 兼容分支等旧客户端全量升级后清理。
   const customModels: Record<string, { model: string; base_url: string; api_key: string }> = {}
-  for (const kind of ['text', 'image', 'video', 'audio'] as const) {
-    const cm = st.customModels.find((m) => m.modelType === kind && m.model.trim() && m.baseUrl.trim())
-    if (cm) customModels[kind] = { model: cm.model.trim(), base_url: cm.baseUrl.trim(), api_key: cm.apiKey }
-  }
-  for (const cm of st.customModels) {
-    if (cm.model.trim() && cm.baseUrl.trim()) {
-      customModels[`custom:${cm.id}`] = { model: cm.model.trim(), base_url: cm.baseUrl.trim(), api_key: cm.apiKey }
-    }
-  }
 
   // 预填充：note 节点文本 + 非 run_set 节点的已有输出（复用，不重跑）
   for (const n of subNodes) {
@@ -740,6 +873,9 @@ export async function executeCanvasLocal(
 
       try {
         const resolved = resolveNodeInputs(nid, subEdges, nodeOutputs)
+        // 图片上传清单日志（2026-11-03）：必须在 toCloudInputs 转换前打——
+        // 转换后全是 base64，无法对账哪张是哪张
+        logUploadManifest(ntype, String(ndata.title ?? ''), resolved)
         const cloudInputs = await toCloudInputs(resolved)
         const result = await callCloudNodeExecute(node, cloudInputs, customModels, signal)
 
@@ -749,30 +885,38 @@ export async function executeCanvasLocal(
           return
         }
 
-        const { output_urls: outputUrls, plain_text: plainText, last_frame_url: lastFrameUrl } = result.data
+        const { output_urls: outputUrls, plain_text: plainText, last_frame_url: lastFrameUrl, download_headers: dlHeaders } = result.data
 
-        // 下载落盘（image/video/audio）
+        // 下载落盘（image/video/audio）——平台模型产物鉴权头透传主进程下载
+        const authHeaders = dlHeaders ?? undefined
         const localPaths: (string | null)[] = []
         if (['image', 'video', 'audio'].includes(ntype)) {
           for (const u of outputUrls) {
-            localPaths.push(await downloadAsset(u, ntype))
+            localPaths.push(await downloadAsset(u, ntype, authHeaders))
           }
         }
         const localPath = localPaths[0] ?? null
 
         // 展示 URL：下载成功 → zyfile://（本地渲染，不依赖网关 URL 可达性）；
-        // 失败 → 回退远程 URL（用户网络可达时仍可看）
+        // 失败回退规则（2026-11-02 修订5 + 2026-11-03 代理扩展）：仅**公开** URL
+        // 才回退远程（浏览器 <video>/<img> 可达）。两类 URL 对浏览器必死：
+        // ①带 authHeaders 的网关鉴权端点；②服务端签名代理 URL（/api/ 相对路径，
+        //   需要登录 Bearer，<video> 标签不带）——一律宁缺勿错：空串 + download_failed
+        //   标记，节点显示"下载失败可重试"而非死链。
         const rootFwd = rootPath.replace(/\\/g, '/')
+        const dlFailed = outputUrls.some((_, i) => !localPaths[i])
         const displayUrls = outputUrls.map((u, i) => {
           const lp = localPaths[i]
-          return lp ? `zyfile:///${rootFwd}/${lp}` : u
+          if (lp) return `zyfile:///${rootFwd}/${lp}`
+          if (authHeaders || u.startsWith('/api/')) return '' // 鉴权/代理端点：浏览器不可达，宁缺勿错
+          return u
         })
 
         // 尾帧链（video 节点）：网关尾帧 URL → 下载 + IEND 校验（3 次重试）→ ffmpeg 兜底
         let lastFrameLocal: string | null = null
         if (ntype === 'video' && lastFrameUrl) {
           for (let attempt = 0; attempt < 3; attempt++) {
-            const rel = await downloadAsset(lastFrameUrl, 'image')
+            const rel = await downloadAsset(lastFrameUrl, 'image', authHeaders)
             if (rel && (await pngComplete(rootPath, rel))) {
               lastFrameLocal = rel
               break
@@ -792,6 +936,10 @@ export async function executeCanvasLocal(
           local_path: localPath,
           local_paths: localPaths,
           plain_text: plainText ?? null,
+          // 下游回源/重试用原始 URL（代理 URL 带签名可重下载；公开 URL 直连），
+          // 不落 zyfile://（下游节点要的是可 fetch 的 HTTP 源）
+          remote_output_url: outputUrls[0] ?? null,
+          remote_output_urls: outputUrls,
           last_frame_url: lastFrameUrl ?? null,
           last_frame_path: lastFrameLocal,
           shot_index: ndata.shotIndex as number | undefined,
@@ -809,6 +957,14 @@ export async function executeCanvasLocal(
           last_frame_display_url: lastFrameLocal
             ? `zyfile:///${rootPath.replace(/\\/g, '/')}/${lastFrameLocal}` : null,
         })
+        // 鉴权端点下载失败警告（2026-11-02 修订5）：产物生成成功但本地落盘失败
+        // （如网关 401）——明示用户重试，不静默给死链
+        if (dlFailed) {
+          emit({
+            type: 'node_quality_flags', node_id: nid,
+            quality_flags: { [nid]: ['download_failed'] },
+          })
+        }
       } finally {
         clearInterval(progressTimer)
       }

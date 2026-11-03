@@ -8,7 +8,7 @@
  */
 
 import { useAIStore } from '@/store/useAIStore'
-import { useAppStore, getAllFilePaths } from '@/store/useAppStore'
+import { useAppStore } from '@/store/useAppStore'
 import { useAuthStore } from '@/store/useAuthStore'
 import { API_BASE_URL } from '@/config/app'
 import { argStr, failResult, makeMetaLine, type ToolCtx, type ToolMeta, type ToolResult } from '@/lib/tools/shared'
@@ -19,73 +19,15 @@ export const AGENTS_TOOLS = [
   'memory',
 ] as const
 
-/** 调研员（researcher）调用端文件内联上限（字符）：
- * call_agent 是后端纯文本轮（无工具循环），调研员无法自己 read_file——
- * 由调用端把委派 prompt 中提到的项目文件内容内联进 context，调研员据此做结构化摘要。
- * 单文件 24K 字符 + 总量 48K 字符封顶：兼顾"一次调用替代 N 轮逐文件读取"的收益
- * 与后端 context 截断上限（agents.py 对 context 截 4000 字符，见下方 prompt 拼接策略）。 */
-const RESEARCHER_INLINE_FILE_MAX = 24_000
-const RESEARCHER_INLINE_TOTAL_MAX = 48_000
+/** B0-2（20261102 PRD §4）：调研员主代读内联已删除——runSubAgentLoop 是受控工具循环
+ * （SUB_AGENT_READONLY_TOOLS 含 read_file），子代理自读所需文件：需要多少读多少，
+ * 比调用端内联截断版（旧 RESEARCHER_INLINE_FILE_MAX 24K 截尾）拿到的是完整内容。
+ * buildResearcherContext / extractFilePathsFromPrompt 随内联路径一并删除。 */
 
-/** 从委派 prompt 中提取项目文件路径（匹配 prompt 里出现的已知项目文件名/相对路径）
- * 返回去重后的绝对/项目相对路径列表 */
-function extractFilePathsFromPrompt(prompt: string): string[] {
-  const tree = useAppStore.getState().tree
-  const allPaths = tree ? getAllFilePaths(tree) : []
-  if (!allPaths.length) return []
-  // 按长度降序匹配（长路径优先，避免 "a.ts" 抢先命中 "a.test.ts" 的前缀）
-  const sorted = [...allPaths].sort((a, b) => b.length - a.length)
-  const found: string[] = []
-  let rest = prompt
-  for (const p of sorted) {
-    if (rest.includes(p)) {
-      found.push(p)
-      // 抹掉已命中片段防止同一路径重复计数
-      rest = rest.split(p).join(' ')
-    }
-  }
-  return found
-}
-
-/** 调研员专用：把 prompt 中提到的文件内容内联为 context 文本。
- * 文件读取走 window.electronAPI（与 read_file 同通道）；失败/超限静默跳过并注明。 */
-async function buildResearcherContext(prompt: string): Promise<{ context: string; inlined: string[]; skipped: string[] }> {
-  const paths = extractFilePathsFromPrompt(prompt)
-  const inlined: string[] = []
-  const skipped: string[] = []
-  let total = 0
-  const parts: string[] = []
-  for (const rel of paths) {
-    if (total >= RESEARCHER_INLINE_TOTAL_MAX) { skipped.push(rel); continue }
-    try {
-      let content = ''
-      const api = (window as unknown as { electronAPI?: { readFile?: (p: string) => Promise<string> } }).electronAPI
-      if (api?.readFile) {
-        content = await api.readFile(rel)
-      } else {
-        // Web 模式无 electronAPI：尝试 fetch 静态服务（与 read_file handler 同款降级）
-        const res = await fetch(`/api/dev/file?path=${encodeURIComponent(rel)}`)
-        if (!res.ok) throw new Error(`HTTP ${res.status}`)
-        content = await res.text()
-      }
-      if (content.length > RESEARCHER_INLINE_FILE_MAX) {
-        content = content.slice(0, RESEARCHER_INLINE_FILE_MAX) + '\n…（超长截断，调研员摘要时请标注不完整）'
-      }
-      parts.push(`── 文件: ${rel} ──\n${content}`)
-      inlined.push(rel)
-      total += content.length
-    } catch {
-      skipped.push(rel)
-    }
-  }
-  const header = inlined.length
-    ? `以下为委派 prompt 中提到的项目文件内容（调用端自动内联，含路径与全文，供你做结构化摘要；格式：── 文件: 路径 ── 分隔）：\n\n`
-    : ''
-  const skipNote = skipped.length
-    ? `\n\n（未能内联的文件: ${skipped.join('、')}——读取失败或超出内联预算，如需其内容请在摘要中注明）`
-    : ''
-  return { context: parts.length ? header + parts.join('\n\n') + skipNote : '', inlined, skipped }
-}
+/** B0-2 子代理报告回传上限（字符）：主窗口只收摘要报告（对标 Claude Code
+ *  subagent 独立上下文——主窗口收摘要），此前 resultText 含完整工具轨迹 +
+ * 文件清单全量进主上下文，无上限。conclusion 优先保留。 */
+const SUB_AGENT_REPORT_MAX = 4000
 
 /** 智能体与记忆组统一 handler：ctx 解构还原 executeOneInner 前言局部变量，case 体原样迁移 */
 export async function agentsHandler(ctx: ToolCtx): Promise<ToolResult> {
@@ -93,100 +35,73 @@ export async function agentsHandler(ctx: ToolCtx): Promise<ToolResult> {
   switch (tool) {
 
       case 'call_agent': {
-        const agentName = argStr(args, 'agent_name') ?? ''
+        // 第六十八轮修订 8（2026-11-02）：类型化委派（对齐 Claude Code Task）——
+        // 委派目标是「用途+工具集」而非人设 agent。task_type 三选，工具集与
+        // 熔断参数内置；不再查 Agent 列表（人设 agent 回归 @agent 对话语义）。
+        const taskType = argStr(args, 'task_type') ?? ''
         const subPrompt = argStr(args, 'prompt') ?? ''
         const contextStr = argStr(args, 'context')
-        if (!agentName || !subPrompt) {
+        if (!taskType || !subPrompt) {
           return failResult({
-            tool, target: agentName, category: 'missing_arg', err_code: 'E_MISSING_ARG',
-            message: 'call_agent 需要 agent_name 和 prompt 参数', summary,
+            tool, target: taskType, category: 'missing_arg', err_code: 'E_MISSING_ARG',
+            message: 'call_agent 需要 task_type 和 prompt 参数', summary,
+          })
+        }
+        if (!['research', 'refactor', 'general'].includes(taskType)) {
+          return failResult({
+            tool, target: taskType, category: 'invalid_arg', err_code: 'E_UNKNOWN_TOOL',
+            message: `task_type 须为 research / refactor / general，收到 "${taskType}"`, summary,
           })
         }
         try {
-          const token = useAuthStore.getState().token
-          // 先查 Agent ID
-          const _timeoutCtrl = new AbortController()
-          const _timeoutTimer = setTimeout(() => _timeoutCtrl.abort(), TIMEOUTS.TOOL_CALL)
-          const listRes = await fetch(`${API_BASE_URL}/api/client/agents`, {
-            headers: token ? { Authorization: `Bearer ${token}` } : {},
-            signal: _timeoutCtrl.signal,
-          })
-          clearTimeout(_timeoutTimer)
-          if (!listRes.ok) throw new Error(`查询 Agent 列表失败: ${listRes.status}`)
-          const listJson = await listRes.json()
-          const agent = (listJson?.data?.items ?? []).find(
-            (a: { name: string; id: number; system_prompt?: string }) => a.name === agentName,
-          ) as { name: string; id: number; system_prompt?: string } | undefined
-          if (!agent) {
-            return failResult({
-              tool, target: agentName, category: 'not_found', err_code: 'E_UNKNOWN_TOOL',
-              message: `Agent "${agentName}" 不存在；可在设置 → 我的 Agents 创建`, summary,
-            })
-          }
-          // 调研员自动内联（改造点 2 补齐）：call_agent 是纯文本轮，调研员无法自读文件——
-          // 调用端把委派 prompt 中提到的项目文件内容自动内联进 context；AI 显式传了 context 则拼接（内联在前，显式 context 在后）
-          let contextPayload: string | null = contextStr || null
-          if (agentName === '调研员') {
-            const { context: inlinedCtx } = await buildResearcherContext(subPrompt)
-            if (inlinedCtx) {
-              contextPayload = inlinedCtx + (contextStr ? `\n\n调用方补充上下文:\n${contextStr}` : '')
-            }
-          }
-          // 调用 /agents/{id}/call，后端返回 system_prompt + user_prompt（简化版）
-          const _timeoutCtrl2 = new AbortController()
-          const _timeoutTimer2 = setTimeout(() => _timeoutCtrl2.abort(), TIMEOUTS.TOOL_CALL)
-          const callRes = await fetch(`${API_BASE_URL}/api/client/agents/${agent.id}/call`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              ...(token ? { Authorization: `Bearer ${token}` } : {}),
-            },
-            body: JSON.stringify({
-              agent_id: agent.id,
-              prompt: subPrompt,
-              context: contextPayload,
-            }),
-            signal: _timeoutCtrl2.signal,
-          })
-          clearTimeout(_timeoutTimer2)
-          if (!callRes.ok) throw new Error(`调用 Agent 失败: ${callRes.status}`)
-          const callJson = await callRes.json()
-          const data = callJson?.data ?? {}
-          // P2 阶段一（gap-roadmap 2026-10-28）：子代理受控工具循环替代后端纯文本轮——
-          // 后端 /call 返回推理结果，前端用 agent 人设（列表接口 system_prompt）+
-          // runSubAgentLoop 跑白名单只读工具循环（8 步/5min/200K 熔断），主代理收结构化报告。
-          // 后端纯文本轮保留为降级路径（循环启动失败时回退）。
+          const { runSubAgentLoop, SUB_AGENT_EDIT_TOOLS, SUB_AGENT_READONLY_TOOLS } = await import('@/lib/subAgentLoop')
+          // 类型 → 标签/系统提示/工具集/熔断。general 不传 opts = 继承主 AI
+          // 全量工具（runSubAgentLoop 白名单缺省语义）。BYOK（自定义模型）时
+          // runSubAgentLoop 内部走 chatWithTools 直连（修订 7），平台模型走
+          // 后端 chat/stream——两路对 handler 透明。
+          const typeLabel = taskType === 'research' ? '调研员' : taskType === 'refactor' ? '改造员' : '通用子代理'
+          const systemPrompt =
+            taskType === 'research'
+              ? '你是只读调研子代理。任务：在独立上下文中完成信息收集与分析——读文件、搜代码、提炼结论。你不能修改任何文件。结论请结构化：要点 + 关键文件:行号出处。'
+              : taskType === 'refactor'
+                ? '你是改造子代理。任务：在独立上下文中完成批量文件修改——读取→修改→get_errors 验证，回报每个文件的变更摘要（改了什么/为什么）。保持项目既有风格；最小改动原则；不引入新依赖除非任务明确要求。'
+                : '你是通用子代理，拥有与主代理同等的工具集。任务：独立完成委派的复杂子任务（过程不需要向用户汇报），输出结构化结论：结果要点 + 关键文件:行号出处 + 每个已修改文件的变更摘要（如有）。'
+          const opts =
+            taskType === 'research'
+              ? { enabledTools: SUB_AGENT_READONLY_TOOLS, maxSteps: 8, maxDurationMs: 5 * 60 * 1000 }
+              : taskType === 'refactor'
+                ? { enabledTools: SUB_AGENT_EDIT_TOOLS, maxSteps: 16, maxDurationMs: 10 * 60 * 1000 }
+                : undefined
           let resultText: string
           try {
-            const { runSubAgentLoop } = await import('@/lib/subAgentLoop')
-            const systemPrompt = typeof agent.system_prompt === 'string' && agent.system_prompt.trim()
-              ? agent.system_prompt
-              : `你是子代理「${agentName}」，负责独立完成委派的信息收集与分析任务。`
-            // 调研员文件内联仍保留（循环首轮上下文）；显式 context 拼接
-            const inlineCtx = contextPayload ?? ''
+            // context 仅透传 AI 显式传入的补充上下文（子代理在独立窗口自读文件）
+            const inlineCtx = contextStr || ''
             const report = await runSubAgentLoop(
               systemPrompt,
               subPrompt,
               inlineCtx,
               signal,
+              opts,
             )
             const trailLines = report.steps.map(
               (s) => `${s.success ? '✓' : '✗'} ${s.tool}${s.target ? `(${s.target})` : ''}`,
             )
-            resultText =
-              `子 Agent「${agentName}」受控循环报告（${report.steps.length} 步工具调用${report.stoppedBy ? `，因${report.stoppedBy === 'steps' ? '步数' : report.stoppedBy === 'time' ? '时间' : 'token'}上限提前终止` : '，正常完成'}）：\n\n` +
-              report.conclusion +
-              (trailLines.length ? `\n\n<工具轨迹>\n${trailLines.join('\n')}\n</工具轨迹>` : '') +
-              (report.filesTouched.length ? `\n<引用文件>\n${report.filesTouched.join('\n')}\n</引用文件>` : '') +
-              `\n<消耗>约 ${report.tokensUsed} tokens</消耗>`
-          } catch (loopErr) {
-            // 降级：循环异常（网络/模型不可用）时回退后端纯文本轮结果
-            const fallbackText = typeof data.result_text === 'string' && data.result_text.trim()
-              ? data.result_text
+            // 工具轨迹压为一行计数清单（完整轨迹对主代理无增量信息——结论已含出处）
+            const trailLine = trailLines.length
+              ? `（工具轨迹 ${report.steps.length} 步：${trailLines.slice(0, 8).join('、')}${trailLines.length > 8 ? ` 等 ${trailLines.length} 步` : ''}）`
               : ''
-            resultText = fallbackText
-              ? `子 Agent「${agentName}」（模型 ${data.model ?? '默认'}·纯文本轮降级）推理结果：\n${fallbackText}`
-              : `子 Agent「${agentName}」调用失败: ${(loopErr as Error).message}`
+            const fileList = report.filesTouched.slice(0, 10)
+            const fullReport =
+              `${typeLabel}报告（${report.steps.length} 步工具调用${report.stoppedBy ? `，因${report.stoppedBy === 'steps' ? '步数' : report.stoppedBy === 'time' ? '时间' : 'token'}上限提前终止` : '，正常完成'}）：\n\n` +
+              report.conclusion +
+              (trailLine ? `\n\n${trailLine}` : '') +
+              (fileList.length ? `\n<引用文件>\n${fileList.join('\n')}${report.filesTouched.length > 10 ? `\n…共 ${report.filesTouched.length} 个` : ''}\n</引用文件>` : '') +
+              `\n<消耗>约 ${report.tokensUsed} tokens</消耗>`
+            resultText = fullReport.length > SUB_AGENT_REPORT_MAX
+              ? fullReport.slice(0, SUB_AGENT_REPORT_MAX) + '\n…（报告超 4000 字符已截断；需更多细节重新委派并缩小问题范围）'
+              : fullReport
+          } catch (loopErr) {
+            resultText = `${typeLabel}调用失败: ${(loopErr as Error).message}`
           }
           return {
             tool,
@@ -196,7 +111,7 @@ export async function agentsHandler(ctx: ToolCtx): Promise<ToolResult> {
             data: makeMetaLine({
               tool: 'call_agent',
               success: true,
-              target: agentName,
+              target: taskType,
               category: 'ran',
               shown_chars: resultText.length,
               shown_lines: resultText.split('\n').length,
@@ -204,13 +119,13 @@ export async function agentsHandler(ctx: ToolCtx): Promise<ToolResult> {
               has_more: false,
               next_offset: null,
               err_code: null,
-              ext: { result: resultText, agent_id: data.agent_id, agent_name: data.agent_name, model: data.model },
+              ext: { result: resultText, task_type: taskType },
             }) + '\n' + resultText,
             content: resultText,
           }
         } catch (e) {
           return failResult({
-            tool, target: agentName, category: 'error', err_code: 'E_UNKNOWN',
+            tool, target: taskType, category: 'error', err_code: 'E_UNKNOWN',
             message: `call_agent 失败: ${(e as Error).message}`, summary,
           })
         }

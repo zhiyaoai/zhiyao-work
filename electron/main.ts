@@ -10,8 +10,9 @@ import { registerShellIpc } from './ipc/shell'
 import { registerFfmpegIpc, registerZyfileScheme, setupZyfileHandler } from './ipc/ffmpeg'
 import { registerOfficeIpc } from './ipc/office'
 import { registerStateIpc } from './ipc/state'
-import { registerGitWorktreeIpc } from './ipc/gitWorktree'
 import { registerUpdaterIpc } from './ipc/updater'
+import { registerMcpIpc } from './ipc/mcp'
+import { registerLlmIpc } from './ipc/llm'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -47,10 +48,12 @@ registerFfmpegIpc()
 registerOfficeIpc()
 // P6 修复：应用状态持久化（lastProject / recentProjects）
 registerStateIpc()
-// P3B（gap-roadmap）：git worktree 隔离（并行任务文件安全）
-registerGitWorktreeIpc()
 // P5③（gap-roadmap）：应用内自动更新（electron-updater；未配置更新源时 no-op）
 registerUpdaterIpc(getMainWindow)
+// MCP 本地直连（2026-10-30 架构改造：连接/调用从云端后端移到本地，支持 SSE/Streamable/stdio）
+registerMcpIpc()
+// LLM 主进程直连（2026-11-02 P1：自定义模型 BYOK 直连，后端收敛为鉴权+计费+历史收集）
+registerLlmIpc(getMainWindow)
 
 // ============ webview 新窗口拦截（新标签页链接在当前 webview 打开） ============
 

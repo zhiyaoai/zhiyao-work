@@ -176,7 +176,7 @@ export function DiffView({ path }: DiffViewProps) {
         <button
           onClick={handleClose}
           className="btn-ghost h-7 w-7 p-0"
-          title="关闭 diff 视图"
+          title="收起 diff（返回变更列表）"
         >
           <X className="w-3.5 h-3.5" />
         </button>

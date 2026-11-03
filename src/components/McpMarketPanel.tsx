@@ -23,6 +23,7 @@ import { useAuthStore } from '@/store/useAuthStore'
 import { API_BASE_URL } from '@/config/app'
 import { canvasToast } from '@/components/canvas/toast'
 import { Tooltip } from '@/components/Tooltip'
+import { localMcpConnect } from '@/lib/mcpLocal'
 
 interface EnvSchemaField {
   key: string
@@ -270,21 +271,29 @@ function InstallDialog({
       const serverId = json?.data?.id as number | undefined
       onDone()
 
-      // 自动连接测试（失败不回滚——服务器保留，用户可稍后编辑重试）
+      // 自动连接测试（本地直连，2026-10-30 改造：失败不回滚——服务器保留，用户可稍后编辑重试）
       if (serverId) {
         setTesting(true)
         try {
-          const tres = await fetch(`${MCP_API}/${serverId}/connect`, {
-            method: 'POST',
-            headers: authHeaders(token),
+          const tres = await localMcpConnect({
+            id: serverId,
+            name: item.key,
+            description: item.description,
+            transport: 'sse',
+            url: url.trim(),
+            command: null,
+            args: null,
+            env: Object.keys(env).length ? JSON.stringify(env) : null,
+            enabled: true,
+            cached_tools: null,
+            last_connected_at: null,
+            last_error: null,
           })
           if (tres.ok) {
-            const tjson = await tres.json()
-            setTestResult({ ok: true, tools: tjson?.data?.tools?.length ?? 0 })
+            setTestResult({ ok: true, tools: tres.tools.length })
           } else {
-            const errText = await tres.text().catch(() => '')
             setTestResult({ ok: false, tools: 0 })
-            setError(`已安装但连接测试失败: ${errText.slice(0, 160)}`)
+            setError(`已安装但连接测试失败: ${tres.error?.slice(0, 160) ?? '未知错误'}`)
           }
         } catch (e) {
           setTestResult({ ok: false, tools: 0 })

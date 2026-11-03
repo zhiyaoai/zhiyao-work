@@ -20,7 +20,7 @@ import {
 } from 'lucide-react'
 import { useAuthStore } from '@/store/useAuthStore'
 import { useDialogStore } from '@/store/useDialogStore'
-import { refreshMcpServersCache } from '@/lib/tools'
+import { refreshMcpServersCache, refreshLocalMcpServers, localMcpConnect, localMcpClose } from '@/lib/tools'
 import { refreshMcpSchemas } from '@/store/useAIStore'
 import { API_BASE_URL } from '@/config/app'
 import { canvasToast } from '@/components/canvas/toast'
@@ -31,7 +31,7 @@ interface McpServer {
   id: number
   name: string
   description: string | null
-  transport: string
+  transport: 'sse' | 'stdio'
   url: string | null
   command: string | null
   args: string | null
@@ -76,6 +76,7 @@ export function McpSettingsTab({ ref }: { ref?: Ref<McpSettingsTabHandle> }) {
       setServers(json?.data?.items ?? [])
       // 同步刷新对话用的 MCP 缓存
       refreshMcpServersCache()
+      refreshLocalMcpServers()
       refreshMcpSchemas()
     } catch (e) {
       console.error('[MCP] 加载服务器列表失败:', e)
@@ -97,6 +98,8 @@ export function McpSettingsTab({ ref }: { ref?: Ref<McpSettingsTabHandle> }) {
         method: 'DELETE',
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       })
+      // 关闭本地连接（2026-10-30 本地直连：进程/HTTP 连接随配置删除而释放）
+      await localMcpClose(id)
       void loadServers()
     } catch (e) {
       console.error('[MCP] 删除失败:', e)
@@ -104,15 +107,12 @@ export function McpSettingsTab({ ref }: { ref?: Ref<McpSettingsTabHandle> }) {
     }
   }
 
-  const handleConnect = async (id: number) => {
+  /** 测试连接（2026-10-30 本地直连：Electron 主进程直连，SSE/Streamable/stdio） */
+  const handleConnect = async (server: McpServer) => {
     try {
-      const res = await fetch(`${API}/${id}/connect`, {
-        method: 'POST',
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      })
+      const res = await localMcpConnect(server)
       if (!res.ok) {
-        const errText = await res.text().catch(() => '')
-        await useDialogStore.getState().askAlert({ title: '连接失败', message: errText.slice(0, 200) })
+        await useDialogStore.getState().askAlert({ title: '连接失败', message: (res.error ?? '未知错误').slice(0, 300) })
       }
       void loadServers()
     } catch (e) {
@@ -130,6 +130,8 @@ export function McpSettingsTab({ ref }: { ref?: Ref<McpSettingsTabHandle> }) {
         },
         body: JSON.stringify({ enabled: !s.enabled }),
       })
+      // 禁用时关闭本地连接（进程/连接释放）；启用时等首次调用自动建连
+      if (s.enabled) await localMcpClose(s.id)
       void loadServers()
     } catch (e) {
       console.error('[MCP] 切换启用状态失败:', e)
@@ -202,7 +204,7 @@ export function McpSettingsTab({ ref }: { ref?: Ref<McpSettingsTabHandle> }) {
             <ServerCard
               key={s.id}
               server={s}
-              onConnect={() => handleConnect(s.id)}
+              onConnect={() => handleConnect(s)}
               onDelete={() => handleDelete(s.id)}
               onToggle={() => handleToggle(s)}
               onEdit={() => { setEditing(s); setShowForm(true) }}
@@ -307,10 +309,10 @@ function ServerCard({
               编辑
             </button>
           </Tooltip>
-          <Tooltip label="测试连接">
+          <Tooltip label="测试连接（本地直连）">
             <button
               onClick={handleConnect}
-              disabled={connecting || server.transport !== 'sse'}
+              disabled={connecting}
               className="btn-ghost h-6 w-6 p-0 disabled:opacity-30"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${connecting ? 'animate-spin' : ''}`} />
@@ -386,6 +388,8 @@ function ServerForm({
         setError(`保存失败: ${errText.slice(0, 200)}`)
         return
       }
+      // 配置变更：关闭本地旧连接（下次调用/测试按新配置重建）
+      if (initial) await localMcpClose(initial.id)
       onSaved()
     } catch (e) {
       setError(`保存失败: ${(e as Error).message}`)

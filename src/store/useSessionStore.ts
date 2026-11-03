@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { useCommandOutputStore } from './useCommandOutputStore'
+import { useAppStore } from './useAppStore'
 
 /**
  * 运行会话注册表镜像（PRD §6.2 / C3 运行态一等公民）
@@ -17,6 +18,8 @@ export interface TermSessionEntry {
   title: string
   alive: boolean
   exitCode: number | null
+  /** 会话工作目录（项目根；空串 = 未记录）：SessionsView 据此按项目过滤（多项目隔离） */
+  cwd: string
 }
 
 interface DesktopPtyApi {
@@ -72,6 +75,7 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
             title: prev?.title ?? '终端会话',
             alive: m.alive,
             exitCode: m.exitCode,
+            cwd: prev?.cwd ?? m.cwd ?? '',
           }
         })
         // 本地注册但主进程尚无（create 进行中的竞态窗口）：保留乐观条目
@@ -96,8 +100,10 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
 
   registerTerminal: (sessionId, title) => {
     if (get().terminals.some((t) => t.sessionId === sessionId)) return
+    // cwd 记录当前项目根（多项目隔离：SessionsView 按项目过滤会话）
+    const cwd = useAppStore.getState().project?.rootPath ?? ''
     set((s) => ({
-      terminals: [...s.terminals, { sessionId, title, alive: true, exitCode: null }],
+      terminals: [...s.terminals, { sessionId, title, alive: true, exitCode: null, cwd }],
     }))
   },
 

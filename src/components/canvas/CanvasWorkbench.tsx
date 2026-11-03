@@ -1,6 +1,6 @@
 ﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowUp, Square, Loader2, ChevronDown, ChevronRight, X, MessageSquareText, FileDiff, GitBranch } from 'lucide-react'
+import { ArrowUp, Square, Loader2, ChevronDown, ChevronRight, X, MessageSquareText, FileDiff } from 'lucide-react'
 import { ActivityBar } from './ActivityBar'
 import { BoardSidebar } from './BoardSidebar'
 import { BoardCanvas } from './board/BoardCanvas'
@@ -19,12 +19,15 @@ import type { ChatMessage } from '@/types'
 import { MarkdownRenderer } from '@/components/common/MarkdownRenderer'
 import { ToolStepsBlock } from '@/components/ChatDock/ToolFeedback'
 import { CommandApprovalCard } from '@/components/ChatDock/CommandApprovalCard'
+import { BranchSwitcher } from '@/components/ChatDock/BranchSwitcher'
 import { UserChoiceCard } from '@/components/ChatDock/UserChoiceCard'
 import { ConversationHistoryDialog, ApprovalModeSelector } from '@/components/ChatDock/ChatDockShared'
-import { WorktreeMergeCard } from '@/components/ChatDock/WorktreeMergeCard'
 import { ChangesPanel } from '@/components/EditorArea/ChangesPanel'
 import { DiffView } from '@/components/EditorArea/DiffView'
 import { Tooltip } from '@/components/Tooltip'
+// P3 上下文管理（PRD §11）：消耗归因建议（blocks.ts 纯函数）+ 逐消息 token 估算
+import { usageAdvice } from '@/lib/context/blocks'
+import { estimateMessageTokens } from '@/lib/context/compression'
 
 /** 斜杠命令菜单已移除（2026-09 M1 反馈#8：仅回填 "/文档 " 文本无后续动作，
  *  AI 靠猜建节点，功能弱）。制品/终端/浏览器入口保留在画板左侧工具栏与 # 模板菜单 */
@@ -104,13 +107,19 @@ export function CanvasWorkbench() {
 /**
  * 上下文用量弹层（demo v9 .ctx-pop 1:1）：输入条右下 Token 图标点击弹出
  * - Token 环 + 用量数字（与侧栏 ContextView 同源口径）
- * - 列表：已读文件 / 项目记忆 / 后台任务摘要（点击行 → 跳侧栏上下文视图看全量）
+ * - P3 注入清单（2026-11-02，PRD §11.1）：当轮 buildVolatileContext 块列表——
+ *   每块类型/名称/估算 token/移除×/钉住📌；移除写 excludedContextKeys（下轮生效）
+ * - P3 消耗归因（PRD §11.3）：四分类（常驻底座/历史重发/工具结果/摘要调用）+ 建议
  * - 替代旧 ContextPill（胶囊已移除：与左下角"上下文"入口重复）
  */
 function ContextPopover() {
   const [open, setOpen] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
   const messages = useAIStore((s) => s.messages)
+  const contextBlocks = useAIStore((s) => s.contextBlocks)
+  const excludedContextKeys = useAIStore((s) => s.excludedContextKeys)
+  const toggleContextBlock = useAIStore((s) => s.toggleContextBlock)
+  const usageBreakdown = useAIStore((s) => s.usageBreakdown)
   const selectedModelId = useSettingsStore((s) => s.selectedModelId)
   const serverModels = useSettingsStore((s) => s.serverModels)
   const activateSideView = useBoardStore((s) => s.activateSideView)
@@ -121,6 +130,16 @@ function ContextPopover() {
     : (model?.context_window ?? 128000)
   const contextTokens = estimateContextTokens(messages)
   const pct = Math.min(100, Math.round((contextTokens / contextLimit) * 100))
+  // P3 钉住状态本地刷新：pinnedWorkset 在 contextGuard（非订阅域），点击后 bump 强制重算
+  const [pinTick, setPinTick] = useState(0)
+  const isPathPinned = useCallback(
+    (path: string) => useAIStore.getState().isPathPinned(path),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [pinTick],
+  )
+  // P3 归因建议（>10% 单类一行，blocks.ts usageAdvice）
+  const advices = useMemo(() => usageAdvice(usageBreakdown), [usageBreakdown])
+  const bdTotal = usageBreakdown.base + usageBreakdown.history + usageBreakdown.toolResults + usageBreakdown.summaries
 
   useEffect(() => {
     if (!open) return
@@ -151,8 +170,90 @@ function ContextPopover() {
         </button>
       </Tooltip>
       {open && (
-        <div className="absolute bottom-full right-0 z-50 mb-2 w-72 rounded-xl border border-zy-border-soft bg-zy-bg-soft p-2.5">
-          <div className="mb-2 text-[11px] text-zy-text-dim">上下文列表（与侧栏「上下文」视图同源）</div>
+        <div className="absolute bottom-full right-0 z-50 mb-2 w-80 rounded-xl border border-zy-border-soft bg-zy-bg-soft p-2.5">
+          {/* P3 注入清单（PRD §11.1）：当轮块列表——名称/条目数/token/移除×/钉住📌 */}
+          {contextBlocks.length > 0 && (
+            <div className="mb-2">
+              <div className="mb-1 text-[11px] text-zy-text-dim">注入清单（下轮请求的实际块构成）</div>
+              <div className="max-h-[180px] space-y-0.5 overflow-y-auto">
+                {contextBlocks.map((b) => {
+                  const removed = b.removableKey !== null && excludedContextKeys.includes(b.removableKey)
+                  const pinned = b.pinnablePath !== null && isPathPinned(b.pinnablePath)
+                  return (
+                    <div
+                      key={`${b.kind}-${b.name}`}
+                      className={`flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] transition-colors hover:bg-zy-bg-elev ${
+                        removed ? 'opacity-45' : ''
+                      }`}
+                    >
+                      <span className="min-w-0 flex-1 truncate text-zy-text-soft">
+                        {removed ? `${b.name}（已移除）` : b.name}
+                      </span>
+                      <span className="shrink-0 font-mono text-[9.5px] text-zy-text-dim">
+                        {removed ? '—' : `~${fmtTokens(b.estTokens)}`}
+                      </span>
+                      {/* 钉住（pinnedWorkset 机制）：老化删除豁免。无 pinnablePath 的块不显示 */}
+                      {b.pinnablePath !== null && (
+                        <Tooltip label={pinned ? '已钉住（老化压缩不删除该文件的工作集）' : '钉住：该文件加入工作集，老化压缩时豁免删除'}>
+                          <button
+                            onClick={() => { useAIStore.getState().pinContextFile(b.pinnablePath!); setPinTick((t) => t + 1) }}
+                            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded text-[10px] transition-colors hover:bg-zy-accent/15 ${
+                              pinned ? 'text-zy-accent' : 'text-zy-text-dim'
+                            }`}
+                            aria-label={pinned ? '取消钉住' : '钉住'}
+                          >
+                            {pinned ? '📌' : '◎'}
+                          </button>
+                        </Tooltip>
+                      )}
+                      {/* 移除（会话级排除集）：下轮起不注入；再点恢复 */}
+                      {b.removableKey !== null && (
+                        <Tooltip label={removed ? '恢复注入' : '移除：本会话后续轮次不再注入该块'}>
+                          <button
+                            onClick={() => toggleContextBlock(b.removableKey!)}
+                            className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-zy-text-dim transition-colors hover:bg-zy-danger/15 hover:text-zy-danger"
+                            aria-label={removed ? '恢复' : '移除'}
+                          >
+                            <X className="h-2.5 w-2.5" />
+                          </button>
+                        </Tooltip>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+          {/* P3 消耗归因（PRD §11.3）：四分类 + >10% 建议 */}
+          {bdTotal > 0 && (
+            <div className="mb-2 border-t border-zy-border-soft pt-1.5">
+              <div className="mb-1 text-[11px] text-zy-text-dim">消耗归因（本会话累计）</div>
+              <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 px-1 text-[10px] text-zy-text-soft">
+                <span className="flex justify-between"><span>常驻底座</span><span className="font-mono text-zy-text-dim">{fmtTokens(usageBreakdown.base)}</span></span>
+                <span className="flex justify-between"><span>历史重发</span><span className="font-mono text-zy-text-dim">{fmtTokens(usageBreakdown.history)}</span></span>
+                <span className="flex justify-between"><span>工具结果</span><span className="font-mono text-zy-text-dim">{fmtTokens(usageBreakdown.toolResults)}</span></span>
+                <span className="flex justify-between"><span>摘要调用</span><span className="font-mono text-zy-text-dim">{fmtTokens(usageBreakdown.summaries)}</span></span>
+              </div>
+              {/* 20261102 A4：缓存命中行（命中部分计费 0.1×）——cached/inputTotal，无命中时提示网关未回传 */}
+              <div className="mt-0.5 flex items-center justify-between px-1 text-[10px]">
+                <span className="text-zy-text-soft">缓存命中</span>
+                {usageBreakdown.cached > 0 ? (
+                  <span className="font-mono text-zy-text-dim">
+                    {fmtTokens(usageBreakdown.cached)}（{Math.round((usageBreakdown.cached / Math.max(1, usageBreakdown.base + usageBreakdown.history + usageBreakdown.toolResults)) * 100)}%）
+                  </span>
+                ) : (
+                  <span className="font-mono text-zy-text-dim">未命中（网关未回传或前缀不稳）</span>
+                )}
+              </div>
+              {advices.length > 0 && (
+                <ul className="mt-1 space-y-0.5">
+                  {advices.map((a) => (
+                    <li key={a} className="text-[9.5px] leading-relaxed text-zy-text-dim">· {a}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
           <button
             className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11.5px] text-zy-text-soft transition-colors hover:bg-zy-bg-elev hover:text-zy-text"
             onClick={() => {
@@ -252,6 +353,9 @@ function ChatDock() {
   const pendingCommandApproval = useAIStore((s) => s.pendingCommandApproval)
   const pendingPromptInjection = useAIStore((s) => s.pendingPromptInjection)
   const setPendingPromptInjection = useAIStore((s) => s.setPendingPromptInjection)
+  // P0-3 尾部优先加载：更早历史游标 + 补拉（向上滚动触发）
+  const olderMessagesCursor = useAIStore((s) => s.olderMessagesCursor)
+  const loadOlderMessages = useAIStore((s) => s.loadOlderMessages)
   // Agent 头像排联动（inline 提及派生见下方 activeMentionAgent）：
   // 头像点击插入 "@名字 " 文本，激活态由文本派生回写 store
   const setActiveAgent = useAIStore((s) => s.setActiveAgent)
@@ -527,7 +631,10 @@ function ChatDock() {
     if (!el) return
     // 距底 < 40px 视为贴底（隐藏滚动条/分数像素误差容忍）
     stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
-  }, [])
+    // P0-3 尾部优先加载：贴顶（距顶 < 60px）自动补拉更早历史（before_id 游标）。
+    // loadOlderMessages 内部有 loadOlderInFlight 防抖，滚动事件连发不会重复请求
+    if (olderMessagesCursor && el.scrollTop < 60) void loadOlderMessages()
+  }, [olderMessagesCursor, loadOlderMessages])
   useEffect(() => {
     const el = scrollRef.current
     if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight
@@ -546,10 +653,6 @@ function ChatDock() {
   }, [input])
 
   const canSend = input.trim().length > 0 && !isStreaming
-  /** P3B（gap-roadmap）：隔离执行开关——git 项目才显示；开启后本任务在独立
-   *  worktree 中跑（.zycode/worktrees/<taskId>），主工作区零改动，完成后浮合流卡 */
-  const [isolate, setIsolate] = useState(false)
-  const isGitRepo = useAppStore((s) => s.isGitRepo)
   const doSend = () => {
     if (!canSend) return
     const body = input.trim()
@@ -561,9 +664,8 @@ function ChatDock() {
     // 构建 LLM 消息时由 buildLLMMessages 展开为全文+usage_hint
     const agentId = pinnedAgent?.id ?? undefined
     const text = pinnedAgent ? `@${pinnedAgent.name} ${body}` : body
-    const opts: { agentId?: number; isolate?: boolean } = {}
+    const opts: { agentId?: number } = {}
     if (agentId !== undefined) opts.agentId = agentId
-    if (isolate && isGitRepo) opts.isolate = true
     void send(text, references.length > 0 ? references : undefined, Object.keys(opts).length ? opts : undefined)
   }
 
@@ -691,6 +793,15 @@ function ChatDock() {
               className="relative max-h-[300px] w-full space-y-2.5 overflow-y-auto overscroll-contain px-3.5 py-2 data-[state=closed]:px-0"
               data-state={showPanel && !collapsed ? 'open' : 'closed'}
             >
+              {/* P0-3 尾部优先加载：顶部"加载更早"入口（贴顶自动触发外的显式兜底） */}
+              {olderMessagesCursor && (
+                <button
+                  onClick={() => void loadOlderMessages()}
+                  className="mx-auto block rounded px-2 py-0.5 text-[10px] text-zy-text-dim transition-colors hover:bg-zy-bg-hover hover:text-zy-text"
+                >
+                  ↑ 加载更早消息
+                </button>
+              )}
               {visible.map((m) => (
                 <div key={m.id} data-dock-msg={m.id}>
                   <DockMessage message={m} />
@@ -887,24 +998,6 @@ function ChatDock() {
             {/* 命令审批模式（手动/自动/全部自动）：原 ZyWork 位置——输入框内、发送键左侧
                 （反馈#3：收起态也保留，审批策略始终可切换） */}
             <ApprovalModeSelector />
-            {/* P3B（gap-roadmap）：隔离执行开关——git 项目显示；本任务跑在独立 worktree，
-                主工作区零改动，完成后浮「待合入」卡（合入/放弃） */}
-            {isGitRepo && (
-              <Tooltip label={isolate ? '隔离执行：开——本任务在独立工作区运行，完成后需合入' : '隔离执行：关——本任务直接改动主工作区'} side="top">
-                <button
-                  onClick={() => setIsolate((v) => !v)}
-                  className={`flex h-6 shrink-0 items-center gap-1 rounded-pill px-1.5 text-[11px] transition-colors ${
-                    isolate
-                      ? 'bg-zy-accent/15 text-zy-accent'
-                      : 'text-zy-text-dim hover:bg-zy-elev-hover/10'
-                  }`}
-                  aria-label="隔离执行开关"
-                >
-                  <GitBranch className="h-3 w-3" />
-                  <span className="hidden sm:inline">隔离</span>
-                </button>
-              </Tooltip>
-            )}
             {isStreaming ? (
               <Tooltip label="停止生成">
                 <button
@@ -941,24 +1034,35 @@ function ChatDock() {
         </div>
       </div>
       {showHistory && <ConversationHistoryDialog onClose={() => setShowHistory(false)} />}
-      {/* P3B（gap-roadmap）：worktree 待合入变更卡片——隔离执行的任务完成后浮现
-          （合入主工作区 / 放弃），悬于对话坞上方不挡输入 */}
-      <div className="absolute -top-2 left-0 right-0 z-40 -translate-y-full">
-        <WorktreeMergeCard />
-      </div>
       {/* 变更面板浮层（旧版 EditorArea/ChangesPanel+DiffView 复用；画板模式此前无入口）。
-          两态：列表（diff/接受/撤销）↔ 单文件 DiffView（ChangesPanel 的"查看"写 diffViewPath，
-          经典模式由 EditorArea 响应，画板在这里自行切换渲染；DiffView 自带返回=置 null 回列表）。
+          左右分栏（2026-10-30 重设计）：点选文件 → 左侧列表收窄 + 右侧展开单文件 DiffView；
+          右侧 X（setDiffViewPath(null)）收折 → 左侧恢复整宽。两栏独立滚动。
           pointer-events-auto 必须显式——ChatDock 外层是事件黑洞容器（ConversationHistoryDialog 同款教训） */}
       {showChanges && (
         <div
           className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-black/40"
           onClick={() => { setShowChanges(false); if (diffViewPath) setDiffViewPath(null) }}
         >
-          <div className="flex h-[72vh] w-[720px] max-w-[92vw] flex-col overflow-hidden rounded-xl border border-zy-border bg-zy-bg-soft shadow-overlay" onClick={(e) => e.stopPropagation()}>
-            {diffViewPath
-              ? <DiffView path={diffViewPath} />
-              : <ChangesPanel onClose={() => setShowChanges(false)} />}
+          <div
+            className={`flex h-[72vh] max-w-[94vw] overflow-hidden rounded-xl border border-zy-border bg-zy-bg-soft shadow-overlay transition-[width] duration-200 ease-out ${
+              diffViewPath ? 'w-[1140px]' : 'w-[720px]'
+            }`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* 左：变更审阅列表（选中文件时收窄为侧栏） */}
+            <div
+              className={`flex min-w-0 flex-col overflow-hidden ${
+                diffViewPath ? 'w-[400px] shrink-0 border-r border-zy-border' : 'w-full'
+              }`}
+            >
+              <ChangesPanel onClose={() => { setShowChanges(false); if (diffViewPath) setDiffViewPath(null) }} />
+            </div>
+            {/* 右：单文件 diff 详情（收折 = DiffView 头部 X → diffViewPath 置 null） */}
+            {diffViewPath && (
+              <div className="flex min-w-0 flex-1 flex-col">
+                <DiffView path={diffViewPath} />
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1406,12 +1510,12 @@ function DockRollbackRail({
  *  - 展开态 max-h-[280px] + overflow-y-auto：在消息内部滚动，
  *    不把对话流顶飞（AskUserQuestion/长粘贴场景的行业标准形态）
  *  - 短消息（≤5 行）完全不受影响，与旧版渲染一致 */
-function UserMessageBubble({ message }: { message: ChatMessage }) {
+function UserMessageBubble({ message, hoverTokens }: { message: ChatMessage; hoverTokens?: number }) {
   const [expanded, setExpanded] = useState(false)
   const lineCount = (message.content ?? '').split('\n').length
   const isLong = lineCount > 6 || (message.content ?? '').length > 500
   return (
-    <div className="flex justify-end">
+    <div className="flex justify-end" title={hoverTokens != null ? `本条消息 ≈ ${fmtTokens(hoverTokens)} token` : undefined}>
       {/* 结构修正（反馈#3）：限高/overflow 容器只包正文——
           v1 把「展开」按钮放进了 overflow-hidden 容器内，长文本时按钮
           跟随正文流被裁掉（用户反馈"没有展开按钮"的根因）。
@@ -1453,10 +1557,17 @@ function UserMessageBubble({ message }: { message: ChatMessage }) {
   )
 }
 
-/** 对话坞消息项：用户右对齐气泡（超长默认折叠）/ AI 紧凑 markdown + 工具步骤折叠 */
+/** 对话坞消息项：用户右对齐气泡（超长默认折叠）/ AI 紧凑 markdown + 工具步骤折叠。
+ *  P3 逐消息 token（PRD §11.2）：hover 显示 estimateMessageTokens——
+ *  本条消息进上下文时的实际占用（与消耗归因同口径） */
 function DockMessage({ message }: { message: ChatMessage }) {
+  // P3 hover token：按消息内容实时估算（toolSteps 已含在 tool 结果消息里，气泡只算正文）
+  const hoverTokens = useMemo(
+    () => estimateMessageTokens({ role: message.role, content: message.content }),
+    [message.role, message.content],
+  )
   if (message.role === 'user') {
-    return <UserMessageBubble message={message} />
+    return <UserMessageBubble message={message} hoverTokens={hoverTokens} />
   }
   if (message.role !== 'assistant') return null
 
@@ -1467,7 +1578,9 @@ function DockMessage({ message }: { message: ChatMessage }) {
   if (!hasContent && !hasToolSteps && !isStreaming && !hasThinking) return null
 
   return (
-    <div className="min-w-0 space-y-0.5">
+    <div className="min-w-0 space-y-0.5" title={`本条消息 ≈ ${fmtTokens(hoverTokens)} token`}>
+      {/* P1-4 消息树：‹k/n› 分支切换器（有兄弟分支时显示） */}
+      {(message.siblingCount ?? 0) > 1 && <BranchSwitcher message={message} />}
       {hasThinking && <ThinkingBlock thinking={message.thinking!} />}
       {hasContent ? (
         // demo .zc-msg-a：浅灰底 + 软边框气泡，圆角 4 14 14 14（左上小角），400 12px/18px，左对齐

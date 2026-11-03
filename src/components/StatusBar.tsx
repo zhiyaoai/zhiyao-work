@@ -8,6 +8,7 @@ import { THEMES } from '@/lib/theme'
 import { useUpdateStore, isDesktopApp } from '@/lib/updateCheck'
 import { useEffect, useState } from 'react'
 import { Tooltip } from '@/components/Tooltip'
+import { estimateContextTokens } from '@/components/canvas/SideViews'
 
 /**
  * P5 修复：TokenRing 用量环的窗口上限。此前 128000 写死——与 P10.1 修复后
@@ -65,7 +66,13 @@ export function StatusBar() {
   const activeChatCustomName = useSettingsStore(
     (s) => s.customModels.find((m) => m.id === s.activeChatCustomId)?.name ?? '',
   )
-  const totalTokens = useAIStore((s) => s.totalTokens)
+  // P3-5a（20261102 二阶 PRD）：口径修复——旧 totalTokens 是"会话累计输出估算"，
+  // 却拿去除以单轮窗口上限（分子分母口径错位：几轮任务就显示 300%/接近上限，
+  // 实际单轮占用可能才 20%）。改为与压缩触发同源的"上下文占用"（单轮口径，
+  // estimateContextTokens 与 SideViews 同源）+ 真实计费口径的会话累计积分。
+  const aiMessages = useAIStore((s) => s.messages)
+  const totalTokens = estimateContextTokens(aiMessages)
+  const sessionCredits = aiMessages.reduce((sum, m) => sum + (m.creditsConsumed ?? 0), 0)
   // 更新推送：桌面端新版本徽标 / 网页版下载入口（2026-10）
   const hasUpdate = useUpdateStore((s) => s.updateInfo?.has_update === true)
   const latestVersion = useUpdateStore((s) => s.updateInfo?.latest_version ?? '')
@@ -171,9 +178,9 @@ export function StatusBar() {
         </button>
       </Tooltip>
 
-      {/* Token 进度环 + 阈值告警 */}
+      {/* 上下文占用环（P3-5a：单轮口径，与压缩触发同源）+ 会话累计积分（真实计费） */}
       <Tooltip
-        label={`Token 用量：${totalTokens} / ${tokenMax}（${Math.round(tokenPct * 100)}%）${tokenPct > 0.85 ? '（接近上限）' : ''}`}
+        label={`上下文占用：${totalTokens.toLocaleString()} / ${tokenMax.toLocaleString()}（${Math.round(tokenPct * 100)}%）${tokenPct > 0.85 ? '（接近压缩线）' : ''} · 本会话累计消耗积分 ${sessionCredits}`}
         side="top"
       >
         <button
@@ -183,7 +190,7 @@ export function StatusBar() {
           }`}
         >
           <TokenRing used={totalTokens} max={tokenMax} />
-          <span>{totalTokens}</span>
+          <span>{sessionCredits > 0 ? `-${sessionCredits}积分` : `${Math.round(tokenPct * 100)}%`}</span>
         </button>
       </Tooltip>
 

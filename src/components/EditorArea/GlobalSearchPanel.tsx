@@ -35,6 +35,12 @@ export function GlobalSearchPanel() {
   const [fileResults, setFileResults] = useState<string[]>([])
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   const openFile = useAppStore((s) => s.openFile)
+  // 多项目隔离：项目切换时清空搜索结果（旧结果指向另一项目的文件，点击会错乱）
+  const projectRoot = useAppStore((s) => s.project?.rootPath ?? '')
+  useEffect(() => {
+    setContentResult(null)
+    setFileResults([])
+  }, [projectRoot])
   const timerRef = useRef<number | null>(null)
   const searchIdRef = useRef(0)
 

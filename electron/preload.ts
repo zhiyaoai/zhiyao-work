@@ -158,16 +158,6 @@ interface DesktopFSAPI {
   /** 记录/清除上次打开的项目路径（null = 关闭项目，recent 列表保留） */
   setLastProject: (projectPath: string | null) => Promise<{ lastProject: string | null; recentProjects: string[] }>
 
-  // === Git Worktree 隔离（P3B：并行任务文件安全） ===
-  /** 创建/复用隔离 worktree（返回 worktree 绝对路径与分支名） */
-  worktreeCreate: (projectRoot: string, taskId: string) => Promise<{ ok: boolean; worktreePath: string | null; branch: string | null; error: string | null }>
-  /** 查询 worktree 相对主分支的变更清单（合流预览） */
-  worktreeDiff: (projectRoot: string, taskId: string) => Promise<{ ok: boolean; stat: string; files: string[]; error: string | null }>
-  /** 合流：worktree 变更合入主工作区（冲突时 abort 并返回 conflict 标记） */
-  worktreeMerge: (projectRoot: string, taskId: string) => Promise<{ ok: boolean; commit: string | null; error: string | null; conflict: boolean }>
-  /** 清理 worktree + 分支 */
-  worktreeRemove: (projectRoot: string, taskId: string) => Promise<{ ok: boolean; error: string | null }>
-
   // === 应用内自动更新（P5③：electron-updater 桥） ===
   /** 主动检查更新（未配置更新源返回 ok:false） */
   updaterCheck: () => Promise<{ ok: boolean; version?: string | null; detail?: string }>
@@ -180,6 +170,76 @@ interface DesktopFSAPI {
     status: 'idle' | 'checking' | 'available' | 'not-available' | 'downloading' | 'downloaded' | 'error'
     percent?: number
     version?: string
+    message?: string
+  }) => void) => () => void
+
+  // === MCP 本地直连（2026-10-30：连接/调用从云端移到本地，三传输） ===
+  /** MCP 服务器配置（与后端 McpServer 表对齐；env 传明文对象，不再过云端） */
+  mcpConnect: (cfg: {
+    id: number
+    name: string
+    transport: 'sse' | 'stdio'
+    url: string | null
+    command: string | null
+    args: string | null
+    env: Record<string, string> | null
+  }) => Promise<{ ok: boolean; tools?: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>; error?: string }>
+  /** 调用 MCP 工具（连接池自动复用；失败自动重连重试一次） */
+  mcpCallTool: (
+    cfg: {
+      id: number
+      name: string
+      transport: 'sse' | 'stdio'
+      url: string | null
+      command: string | null
+      args: string | null
+      env: Record<string, string> | null
+    },
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => Promise<{ ok: boolean; result?: unknown; error?: string }>
+  /** 列出工具（连接池命中直接刷列表，不重连；AI 对话每轮注入 schema 用） */
+  mcpListTools: (cfg: {
+    id: number
+    name: string
+    transport: 'sse' | 'stdio'
+    url: string | null
+    command: string | null
+    args: string | null
+    env: Record<string, string> | null
+  }) => Promise<{ ok: boolean; tools?: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>; error?: string }>
+  /** 关闭连接（配置更新/删除时调用） */
+  mcpClose: (serverId: number) => Promise<{ ok: boolean }>
+
+  // === LLM 主进程直连（2026-11-02 P1：自定义模型 BYOK 直连，Key 不出本机） ===
+  /** 直连流式对话：启动后事件经 onLlmEvent 广播（与后端 SSE 事件同构） */
+  llmStreamChat: (payload: {
+    baseUrl: string
+    apiKey: string
+    model: string
+    messages: Array<Record<string, unknown>>
+    temperature: number
+    maxTokens: number
+    tools: Array<Record<string, unknown>> | null
+    toolChoice: { type: 'function'; function: { name: string } } | null
+    enableThinking: boolean
+    convKey: string | null
+  }) => Promise<{ ok: boolean; status?: number }>
+  /** 中止当前直连流（用户点停止） */
+  llmAbortChat: () => Promise<{ ok: boolean }>
+  /** 连通性测试（设置页「测试连接」按钮；kind 决定探测端点：chat 走 1-token 推理，生成型走 GET /models） */
+  llmTestChat: (cfg: { baseUrl: string; apiKey: string; model: string; kind?: string }) => Promise<{ ok: boolean; latency_ms?: number; detail?: string }>
+  /** 鉴权产物下载（主进程代取，无 CORS；BYOK 网关产物端点需要 Bearer 时用） */
+  llmDownloadAsset: (cfg: { url: string; authHeaders?: Record<string, string> }) => Promise<{ ok: boolean; base64?: string; status?: number; error?: string }>
+  /** 直连事件订阅（content/thinking/tool_progress/tool_calls/done/error/warning） */
+  onLlmEvent: (callback: (ev: {
+    type: 'content' | 'thinking' | 'tool_progress' | 'tool_calls' | 'done' | 'error' | 'warning'
+    content?: string
+    thinking?: string
+    tool_progress?: { index?: number; name?: string; args_len?: number }
+    tool_calls?: Array<{ id: string; type: string; function: { name: string; arguments: string } }>
+    usage?: { prompt_tokens?: number; completion_tokens?: number; cached_tokens?: number }
+    finish_reason?: string
     message?: string
   }) => void) => () => void
 }
@@ -353,16 +413,6 @@ contextBridge.exposeInMainWorld('desktopAPI', {
   setLastProject: (projectPath: string | null): Promise<{ lastProject: string | null; recentProjects: string[] }> =>
     ipcRenderer.invoke('app:setLastProject', projectPath),
 
-  // Git Worktree 隔离（P3B：并行任务文件安全）
-  worktreeCreate: (projectRoot: string, taskId: string) =>
-    ipcRenderer.invoke('git:worktreeCreate', projectRoot, taskId),
-  worktreeDiff: (projectRoot: string, taskId: string) =>
-    ipcRenderer.invoke('git:worktreeDiff', projectRoot, taskId),
-  worktreeMerge: (projectRoot: string, taskId: string) =>
-    ipcRenderer.invoke('git:worktreeMerge', projectRoot, taskId),
-  worktreeRemove: (projectRoot: string, taskId: string) =>
-    ipcRenderer.invoke('git:worktreeRemove', projectRoot, taskId),
-
   // 应用内自动更新（P5③：electron-updater 桥）
   updaterCheck: () => ipcRenderer.invoke('updater:check'),
   updaterDownload: () => ipcRenderer.invoke('updater:download'),
@@ -372,5 +422,26 @@ contextBridge.exposeInMainWorld('desktopAPI', {
     const handler = (_e: unknown, ev: unknown) => callback(ev as Parameters<typeof callback>[0])
     ipcRenderer.on('zy:updater', handler)
     return () => { ipcRenderer.removeListener('zy:updater', handler) }
+  },
+
+  // MCP 本地直连（2026-10-30：三传输，连接/调用全部本地）
+  mcpConnect: (cfg) => ipcRenderer.invoke('mcp:connect', cfg),
+  mcpCallTool: (cfg, toolName, args) => ipcRenderer.invoke('mcp:callTool', cfg, toolName, args),
+  mcpListTools: (cfg) => ipcRenderer.invoke('mcp:listTools', cfg),
+  mcpClose: (serverId) => ipcRenderer.invoke('mcp:close', serverId),
+
+  // LLM 主进程直连（2026-11-02 P1：自定义模型 BYOK 直连）
+  llmStreamChat: (payload) => ipcRenderer.invoke('llm:streamChat', payload),
+  llmAbortChat: () => ipcRenderer.invoke('llm:abortChat'),
+  llmTestChat: (cfg) => ipcRenderer.invoke('llm:testChat', cfg),
+  llmDownloadAsset: (cfg) => ipcRenderer.invoke('llm:downloadAsset', cfg),
+  // 通用直连 HTTP 通道（2026-11-02 修订 9）：绕渲染层 CORS——Node fetch 代理
+  llmProxyFetch: (cfg: { url: string; method?: string; headers?: Record<string, string>; body?: string; abortId?: string }) =>
+    ipcRenderer.invoke('llm:proxyFetch', cfg),
+  llmAbortProxy: (abortId: string) => ipcRenderer.invoke('llm:abortProxy', abortId),
+  onLlmEvent: (callback) => {
+    const handler = (_e: unknown, ev: Parameters<typeof callback>[0]) => callback(ev)
+    ipcRenderer.on('llm:event', handler)
+    return () => { ipcRenderer.removeListener('llm:event', handler) }
   },
 } satisfies DesktopFSAPI)

@@ -28,6 +28,9 @@ interface AuthState {
   setAuth: (token: string, user: UserInfo) => void
   updateUser: (user: Partial<UserInfo>) => void
   logout: () => void
+  /** 用旧 token 换新 token（后端 7 天宽限）。成功更新 state 并返回 true；
+   *  失败（超宽限期/网络）返回 false，不动登录态——由调用方决定是否 logout */
+  refreshToken: () => Promise<boolean>
 }
 
 // 后端 API 基础地址（仅 origin，不含 /api 前缀），统一从 config/app 导入。
@@ -122,6 +125,24 @@ export const useAuthStore = create<AuthState>()(
       logout: () => {
         set({ token: null, user: null, isAuthenticated: false })
       },
+      refreshToken: async () => {
+        const old = useAuthStore.getState().token
+        if (!old) return false
+        try {
+          const res = await fetch(`${API_BASE_URL}/api/client/auth/refresh`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${old}` },
+          })
+          if (!res.ok) return false
+          const json = await res.json()
+          const newToken = json?.data?.access_token
+          if (typeof newToken !== 'string' || !newToken) return false
+          set({ token: newToken })
+          return true
+        } catch {
+          return false
+        }
+      },
     }),
     {
       name: 'zycode-auth',
@@ -135,8 +156,12 @@ export const useAuthStore = create<AuthState>()(
  *
  * 内置超时（AbortController，默认 10 秒），避免后端无响应时 fetch 永远 pending 导致 UI 卡死。
  * 可通过 timeout 参数为慢请求（如 loadConversation 加载长历史）传入更长超时。
- * 401 时自动清理 token 并跳转登录页（避免下次启动仍用过期 token 卡在转圈）。
+ * 401 时先尝试续期（refresh 后端 7 天宽限；并发请求同时 401 只发一次 refresh），
+ * 续期成功重放原请求；续期失败才清理登录态跳登录页。
  */
+// 全局 refresh 单飞（single-flight）：并发 401 共享同一次续期 Promise
+let refreshInFlight: Promise<boolean> | null = null
+
 export async function apiFetch<T = unknown>(
   path: string,
   options: RequestInit = {},
@@ -181,8 +206,36 @@ export async function apiFetch<T = unknown>(
       continue
     }
 
-    // 401 token 失效：清理登录状态，避免下次启动仍用过期 token 卡在转圈
+    // 401 token 失效：先续期重放（7 天宽限），续不上才清理登录态
     if (res.status === 401) {
+      if (!refreshInFlight) {
+        refreshInFlight = useAuthStore.getState().refreshToken().finally(() => {
+          refreshInFlight = null
+        })
+      }
+      const refreshed = await refreshInFlight
+      if (refreshed && !options.signal?.aborted) {
+        // 续期成功：带新 token 重放本请求（单次，不再递归重放——续期后仍 401
+        // 属异常，走下方错误路径交给调用方）
+        const token2 = useAuthStore.getState().token
+        const res2 = await fetch(`${API_BASE_URL}${path}`, {
+          ...options,
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token2 ? { Authorization: `Bearer ${token2}` } : {}),
+            ...options.headers,
+          },
+        })
+        if (res2.status !== 401) {
+          if (!res2.ok) {
+            const err = await res2.json().catch(() => ({ detail: res2.statusText }))
+            throw new Error(err.detail || `请求失败 ${res2.status}`)
+          }
+          const json2 = await res2.json()
+          return json2.data ?? json2
+        }
+      }
+      // 续期失败（超 7 天宽限）或重放仍 401：清理登录态
       useAuthStore.getState().logout()
       throw new Error('登录已过期，请重新登录')
     }

@@ -77,6 +77,16 @@ export default defineConfig(({ mode }) => {
     build: {
       target: 'esnext',
       chunkSizeWarningLimit: 1500,
+      rollupOptions: {
+        output: {
+          // P1-3：js-tiktoken 单独分包（~300KB encoding 数据）——避免影响首屏
+          manualChunks(id: string) {
+            if (id.includes('js-tiktoken') || id.includes('node_modules/.pnpm/js-tiktoken')) {
+              return 'vendor-tiktoken'
+            }
+          },
+        },
+      },
     },
     optimizeDeps: {
       esbuildOptions: {

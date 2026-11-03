@@ -90,11 +90,6 @@ interface DesktopAPI {
   getAppState: () => Promise<{ lastProject: string | null; recentProjects: string[] }>
   /** 记录/清除上次打开的项目路径（null = 关闭项目，recent 列表保留） */
   setLastProject: (projectPath: string | null) => Promise<{ lastProject: string | null; recentProjects: string[] }>
-  // === Git Worktree 隔离（P3B：并行任务文件安全） ===
-  worktreeCreate: (projectRoot: string, taskId: string) => Promise<{ ok: boolean; worktreePath: string | null; branch: string | null; error: string | null }>
-  worktreeDiff: (projectRoot: string, taskId: string) => Promise<{ ok: boolean; stat: string; files: string[]; error: string | null }>
-  worktreeMerge: (projectRoot: string, taskId: string) => Promise<{ ok: boolean; commit: string | null; error: string | null; conflict: boolean }>
-  worktreeRemove: (projectRoot: string, taskId: string) => Promise<{ ok: boolean; error: string | null }>
   // === 应用内自动更新（P5③：electron-updater 桥） ===
   updaterCheck: () => Promise<{ ok: boolean; version?: string | null; detail?: string }>
   updaterDownload: () => Promise<{ ok: boolean; detail?: string }>
@@ -105,6 +100,39 @@ interface DesktopAPI {
     version?: string
     message?: string
   }) => void) => () => void
+  // === MCP 本地直连（2026-10-30：连接/调用从云端移到本地，SSE/Streamable/stdio） ===
+  mcpConnect: (cfg: {
+    id: number
+    name: string
+    transport: 'sse' | 'stdio'
+    url: string | null
+    command: string | null
+    args: string | null
+    env: Record<string, string> | null
+  }) => Promise<{ ok: boolean; tools?: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>; error?: string }>
+  mcpCallTool: (
+    cfg: {
+      id: number
+      name: string
+      transport: 'sse' | 'stdio'
+      url: string | null
+      command: string | null
+      args: string | null
+      env: Record<string, string> | null
+    },
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => Promise<{ ok: boolean; result?: unknown; error?: string }>
+  mcpListTools: (cfg: {
+    id: number
+    name: string
+    transport: 'sse' | 'stdio'
+    url: string | null
+    command: string | null
+    args: string | null
+    env: Record<string, string> | null
+  }) => Promise<{ ok: boolean; tools?: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>; error?: string }>
+  mcpClose: (serverId: number) => Promise<{ ok: boolean }>
 }
 
 interface Window {

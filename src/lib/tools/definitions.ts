@@ -1,95 +1,22 @@
 /**
  * W4-1 拆分：工具定义层（纯数据、零依赖，从 lib/tools.ts 迁出）
- * - TOOL_DEFINITIONS：注入 system prompt 的工具说明书（文本协议/ReAct 用）
+ * - buildToolDefinitions()：组装工具说明书（system prompt 注入用）——
+ *   FC 瘦身清单（工具名 + 一句话用途；参数细节走 FC schema，省 ~15K token/轮）
+ *   + 两段协议无关行为指引。文本标签协议全量工具表已于 2026-11 P0-2 砍除。
  * - ToolSchema / getToolsSchema：OpenAI function calling 格式的结构化 schema（按模式过滤）
+ *
+ * 拆分纪律：TOOL_GUIDE_A / TOOL_GUIDE_B 是**协议无关**的行为指引
+ * （Office 生成质量/探索纪律/工具结果协议/run_command 语义/画板运行态）。
  * tools.ts re-export 保持 '@/lib/tools' 对外接口不变
  */
 // ============ 工具定义（注入 system prompt） ============
 
-export const TOOL_DEFINITIONS = `你可以使用以下工具直接操作用户的文件系统和执行命令：
-
-## 可用工具
-
-| 工具 | 说明 | 参数 |
-|------|------|------|
-| create_file | 创建新文件（已存在且内容不同时整体覆盖重建；旧内容自动记入变更面板，用户可看 diff 并一键撤销） | path(路径), content(完整内容) |
-| create_ppt | 生成 PowerPoint 演示文稿（.pptx 二进制文件）。**用户要求"生成PPT/演示文稿"时必须用此工具，禁止生成 HTML 替代**。支持主题（theme: corporate/tech/elegant/vibrant/minimal）、6 种布局（cover/section/two_column/table/quote/bullets）、子级要点与图片，详见下方「Office 生成质量指引」 | path(.pptx 路径), slides([{title, subtitle?, layout?, bullets?, columns?, table?, quote?, image?, notes?}]), theme?(字符串预设或自定义对象) |
-| create_docx | 生成 Word 文档（.docx 二进制文件）。**用户要求"生成Word/文档/报告/合同"时必须用此工具，禁止生成 HTML 替代**。支持表格、富文本段落（runs 加粗/斜体/颜色）、层级标题、对齐、页眉页脚。**写论文/开题报告时用 template 套学术模板**（journal_cnki 知网期刊 / thesis_bachelor 本科毕业论文 / thesis_master 硕博学位论文 / thesis_proposal 开题报告），paper 传题目/作者/摘要等元数据自动生成封面+摘要页+目录，详见下方「Office 生成质量指引」 | path(.docx 路径), sections([{heading?, heading_level?, paragraph?, runs?, bullets?, table?, alignment?}]), doc_options?({header_text?, footer_text?, page_numbers?, title?}), template?(论文模板名), paper?({title, school?, authors?, abstract?, keywords?, ...}) |
-| create_excel | 生成 Excel 表格（.xlsx 二进制文件）。**用户要求"生成表格/Excel"时必须用此工具，禁止生成 CSV/Markdown 替代**。支持公式（= 开头自动识别）、表头样式、列宽、数字格式、合并单元格，详见下方「Office 生成质量指引」 | path(.xlsx 路径), sheets([{name, rows, header_row?, column_widths?, number_formats?, merge_cells?}]) |
-| create_mindmap | 生成思维导图（.xmind 文件，XMind 可直接打开，应用内可交互预览）。**用户要求"思维导图/导图/脑图"时必须用此工具，禁止生成 HTML 或纯文本缩进替代**。大纲用 markdown（# 标题层级 + - 列表缩进）或 nodes 结构化数组 | path(.xmind 路径), outline(markdown 大纲, 推荐), nodes?([{text, children}] 层级数组), title?(中心主题) |
-| edit_file | 编辑已有文件（精确文本替换，old_text 必须唯一匹配） | path(路径), old_text(原文本), new_text(新文本) |
-| delete_file | 删除文件 | path(路径) |
-| read_file | 读取**文本**文件内容（代码/配置/Markdown 等）。**二进制文件禁止用此工具**：.xlsx/.xls/.csv/.pdf/.docx/.pptx 用 parse_document 读取，图片扩展名可返回 base64。返回 result_data 第 1 行是 <meta> JSON（含 start_line/end_line/total_lines/has_more/next_offset 字段，全部是结构化事实），之后每行前缀 <L N> 行号。offset / limit **按行号语义**，offset 从 0 开始。FC 模式下可一次返回多个 read_file 调用实现批量读取。**已读过的文件内容已在上下文中，勿重复全量读取同一文件**；仅需查看特定行段时用 offset/limit 续读。 | path(路径), offset(起始行号 0-based, 可选), limit(最大行数, 可选) |
-| list_directory | 列出目录内容。**禁止递归遍历整个目录树**——项目结构已在系统上下文「文件清单」中给出，仅当确需查看某个具体子目录时调用一次 | path(目录路径，可选) |
-| search_codebase | 在代码库中搜索内容（关键字/符号/正则，大小写不敏感），返回匹配的 文件路径:行号:内容片段。**定位代码首选工具**——比逐个 read_file 盲读快得多 | query(搜索词或正则) |
-| search_files | 按文件名搜索文件（与 search_codebase 按内容互补）。支持通配符 * 和 ?（如 *.test.ts、Button*.tsx），无通配符按子串模糊匹配。知道文件名但不知位置时用 | query(文件名/通配符模式) |
-| research | **探索隔离**（对标 Trae Subagent 独立上下文）：在隔离子上下文中批量执行 search+read+符号提取，仅返回压缩摘要（符号概览+相关片段+file:line）。完整工具结果不进主上下文，大幅节省 token。需要理解多处代码时用此工具替代多次 read_file | goal(探索目标), query(搜索关键词,可选), files(文件路径列表,可选), max_files(最多精读数,默认5) |
-| run_command | 执行终端命令（npm/git/node/构建命令等）。返回 result_data 含 command/cwd/exit_code/stdout/stderr 结构化字段。 | command(命令字符串) |
-| terminal_run | 在画板终端会话中执行命令：立即返回 sessionId，命令输出实时流式显示在画板终端节点（用户可见），长驻进程（dev server/watch）输出累积在会话缓冲区。**长驻/交互式命令用此工具**，之后用 read_terminal 轮询读输出；短命令仍用 run_command（阻塞收 stdout 更直接） | command(命令字符串) |
-| read_terminal | 读取终端会话的输出缓冲（scrollback 尾部 N 行，已去除 ANSI 转义）。terminal_run 之后用此工具读命令输出/日志；dev server 启动后等几秒再读，看到报错即可修复再验证 | session_id?(会话 id，缺省读最近的会话), tail?(尾部行数，默认 80) |
-| read_browser | 读取画板浏览器节点当前页面的文本内容 + 控制台输出（错误/警告）。**项目运行调试闭环的感知端**：dev server 启动并页面打开后，用此工具看页面实际渲染文本与控制台报错，据此修 bug/优化，改完再读验证 | url?(匹配目标页面的 url 关键词，缺省取最近活动的页面) |
-| browser_navigate | 打开/导航网页：画板中已有浏览器节点则导航它，没有则新建节点。访问网站、调研网页、调试本地 dev server 页面的入口动作 | url(完整网址，如 https://example.com 或 http://localhost:5173) |
-| browser_snapshot | **浏览器操作的核心感知**：返回当前页面全部可交互元素的带编号清单（按钮/输入框/链接的标签、文本、placeholder）。click/type 按此编号操作。操作前先 snapshot 观察，操作后再 snapshot 验证 | target?(url 关键词，缺省最近活动页面) |
-| browser_click | 点击 snapshot 清单中编号对应的元素（会先高亮目标让用户看见） | index(元素编号，来自最近一次 browser_snapshot), target?(url 关键词) |
-| browser_type | 向编号对应的输入框/文本域输入文本。submit=true 时输入后按回车提交（搜索/登录场景） | index(元素编号), text(要输入的完整文本), submit?(是否回车提交，默认 false), target?(url 关键词) |
-| browser_scroll | 滚动页面（查看视口外的内容，滚动后可再次 snapshot 获取新进入视口的元素） | direction?(down/up/left/right，默认 down), amount?(像素，默认 600), target?(url 关键词) |
-| browser_wait | 等待页面就绪：文本出现或 CSS 选择器命中（导航/点击后的页面跳转加载） | text?(等待出现的文本), selector?(等待命中的 CSS 选择器), timeout?(毫秒，默认 8000) |
-| get_errors | 获取项目或指定文件的编译/Lint 错误（TypeScript/ESLint）。修改代码后调用此工具验证是否引入新错误，无需先 edit_file。不传 path 检查整个项目（tsc --noEmit）；传 path 只检查单个文件（eslint，快）。 | path(文件路径，可选，不填则检查整个项目) |
-| git_changes | 获取 Git 工作区变更（status + diff stat）。返回分支名、变更文件列表（XY 状态码）、未暂存/已暂存 diff 行数统计。比 run_command 跑 git status 更高效，一次调用返回结构化数据 | (无参数) |
-| todo_write | 创建或更新计划待办列表（对标 Trae TodoWrite）。复杂任务开始时调用创建步骤；每步执行完后再次调用更新 status。用户在画板侧栏任务视图实时看到进度。 | todos(数组：[{id, text, status}]) status: pending/running/done/skipped |
-| ask_user | 向用户提问并提供可选项（对标 Trae 交互卡片）。用于需要用户决策的场景：选择方案、确认配置等。用户点击选项或补充后自动继续。 | question(问题), options(选项数组，可空), allow_supplement(是否允许补充，默认true) |
-| convert_document | 旧格式转换：.doc→.docx / .xls→.xlsx / .ppt→.pptx。生成新文件（原名换后缀，重名自动加 _converted）并自动打开。**编辑 .doc/.xls/.ppt 老文件、或读取 .doc/.ppt 前必须先调用此工具**（edit_document 仅支持新格式；读 .xls 数据可直接 parse_document 无需转换）：xls 走纯 Python 保数据（日期/前导零/合并单元格/列宽），doc/ppt 优先本机 Office COM、LibreOffice 兜底 | path(旧格式文件路径) |
-| parse_document | **读取办公文档内容的标准工具**（read_file 拒绝二进制后请改用此工具）：解析 .xlsx/.xls/.csv/.pdf/.docx/.pptx 为结构化文本——Excel/CSV 输出 Markdown 表格，PDF/Word/PPT 输出纯文本。用户上传数据文件做分析、读取表格数据、搬运旧表数据时必用。需要完整搬运表格数据时传 max_rows（上限 2000，默认 200 会截断大表）。**禁止用 run_command/PowerShell 读取办公文档** | path(文件路径), max_rows?(最大返回行数, 表格搬运时调大, 上限 2000) |
-| web_search | 联网搜索信息（竞品分析、市场调研、新闻资讯、资料汇总等），返回搜索结果摘要。回答时效性问题（"今天/最新/现在"）前必用 | query(搜索关键词) |
-| generate_chart | 生成图表（bar 柱图/line 折线/pie 饼图/scatter 散点），返回 PNG 图片直接嵌入对话。数据分析结论需要可视化对比时用 | chart_type?(bar/line/pie/scatter), title?, x_label?, y_label?, data(单系列 JSON), series?(多系列 JSON) |
-| edit_document | 结构化编辑已有 Excel/Word/PPT（保留原格式）：Excel edit_cell 写单格 / fill_rows 批量填充（表格搬运主通道，一次写入整块二维数组）；Word append_blocks 批量追加内容块（流式生成主通道）/ insert_blocks 锚点插入 / delete_paragraph 删段 / set_style 改样式 / append_paragraph / replace_text；PPT set_title 改页标题 / append_slide 追加标题要点页 / delete_slide 删页 / set_notes 写备注 / replace_text 全文替换。**用户要求修改已有文档时必须用此工具，禁止换路径 create 新文件替代修改** | path, operation, 及对应参数（blocks/after/find/style/rows/cell/slide_index/bullets/notes 等） |
-
-## Office 生成质量指引（create_ppt / create_docx / create_excel / create_mindmap）
-
-**PPT 布局选用**（每张幻灯片 layout 可显式指定，不指定时按内容自动推断）：
-- 首尾页用 cover/closing（主色满屏+副标题），第 2 页目录用 agenda（左栏标题+右栏编号条目），章节分隔页用 section（大页码）
-- 要点页用 bullets（默认），支持子级要点 {text, level: 0-2} 自动缩进换符号
-- 方案对比/优缺点分析用 two_column（左右双卡片）；数据展示用 table（主色表头+斑马纹）；名言/客户证言用 quote
-- 可放图片 image: {data_url}（须 data:image/ 开头的 base64）；演讲备注 notes 不显示在页面上
-- 完整结构建议：cover → agenda 目录 → section/内容页（混用 bullets/two_column/table）→ closing，总页数 8-15 张为宜
-- 汇报人/日期/单位传 meta: {author, date, company}（显示在封面/结尾页，date 缺省当天），勿手写进 subtitle
-
-**PPT 主题**：theme 传预设名 corporate（商务蓝）/tech（科技青）/elegant（雅致棕金）/vibrant（活力紫粉）/minimal（极简黑白），或传 {primary, accent, bg, text} 自定义（hex 不带 #）。用户未指定时按内容气质选择（商务报告→corporate，产品介绍→tech）。
-
-**PPT 修改**：已有 .pptx 需精确修改时用 edit_document（勿重建）：改页标题 set_title（slide_index+text）、追加页 append_slide（text+bullets+notes，自动套现有版式）、删页 delete_slide、写演讲备注 set_notes、全文替换 replace_text。
-
-**docx 排版**：
-- 对比数据、参数清单、报价明细用 table: {headers, rows, banded?}（蓝底白字表头+斑马纹）
-- 段内强调用 runs: [{text, bold?, italic?, underline?, strike?, color?}]（color 为 hex 不带 #）替代纯 paragraph
-- 章节层级用 heading_level: 1-4；正式报告配 doc_options: {header_text, footer_text, page_numbers: true}
-
-**docx 流式生成**（长文档分批策略，避免单次 JSON 超限）：
-- 内容较长（预计 >30 块或 >8000 字）时：先 create_docx 建骨架（标题+目录章节头），再逐批 edit_document append_blocks 追加正文，每批 ≤50 块为宜
-- append_blocks 的 blocks 块协议与 create_docx 的 sections 一致（heading/paragraph+runs/bullets/table/page_break）
-- 需要在既有文档中间补内容用 insert_blocks（after 传锚点文本，须唯一）；删段用 delete_paragraph（find 须唯一命中）；调整层级用 set_style
-
-**论文模板**（用户要写论文/开题报告/期刊投稿时优先用 template，勿手搓封面）：
-- create_docx 传 template: journal_cnki（知网期刊）/ thesis_bachelor（本科）/ thesis_master（硕博）/ thesis_proposal（开题报告），自动生成封面、中英文摘要、目录前置页并套用宋体正文+黑体标题+首行缩进+页码
-- 元信息（题目/学校/学院/专业/姓名/学号/导师/日期/摘要/关键词）放 paper 参数，勿塞进 sections
-- 长论文结合流式策略：template + paper + 前 2-3 章骨架一次 create_docx，后续逐批 append_blocks
-
-**Excel 数据**：
-- 汇总行/统计列直接写公式字符串（如 "=SUM(B2:B10)"、"=AVERAGE(C2:C9)"），以 = 开头自动识别为公式
-- 首行是表头时加 header_row: true（加粗+浅灰蓝底）；列宽 column_widths 按内容长度给（编号列 6-10，名称列 15-25，金额列 12-15）
-- 金额列配 number_formats（如 {"C2:C10": "#,##0.00"}）；大标题用 merge_cells: ["A1:F1"] 合并首行
-
-**思维导图**（create_mindmap，outline 用 markdown 大纲，推荐）：
-- 大纲写法：# ~ ###### 对应 1-6 级分支；标题下用 -/*/+/1. 列表项继续细分（缩进 2/4 空格或 tab 均可）；单个 # 根标题即中心主题，多个一级标题会自动包一层 title 作为中心主题
-- 分支粒度：每个节点一句短语（≤20 字），单层分支 3-7 个为宜；总节点 ≤800、深度 ≤10，超限会被拒绝——内容过多时收敛为层级归纳而非平铺
-- 已有 .xmind 只能重建（无 edit 通道）；用户说「思维导图/导图/脑图/mindmap」时必须用此工具生成 .xmind，**禁止生成 markdown 缩进文本、HTML 或 SVG 假装导图**
-
-**表格搬运**（旧表数据 → 新表头填充，高频办公场景）：
-- 标准流程：parse_document 读旧表（超过 200 行传 max_rows: 2000）→ 按新表头重排/映射数据 → 目标表写入
-- 目标表不存在：create_excel 一次生成（新表头放 rows[0]，数据行跟后面，header_row: true）
-- 目标表已存在（用户模板，通常已有表头和样式）：edit_document 用 fill_rows 操作，rows 传数据二维数组、cell 传数据起始格（表头在第 1 行时从 A2 开始）——**禁止用 edit_cell 逐格搬运，一次 fill_rows 写入整块**
-- 搬运时保持数据原貌：纯数字保持数值（可参与公式），编号类前导零（如 "00123"）保持文本；旧表缺失的字段填 null（跳过不写）或留待用户补充
-
-## 探索纪律（强制，违反会触发系统空转提醒）
+// ---------- 段2：协议无关行为指引 A ----------
+// P2-3（2026-11-02）Office 工具细节段已迁各工具 schema description（PRD §10.1
+// "工具描述全量迁 tools 参数"）——PPT 布局/主题/修改、docx 排版/流式分批、论文
+// 模板、Excel 公式/格式、思维导图粒度、表格搬运流程，全部并入对应工具的 FC
+// description，模型经 tools 通道原生获取，system 区不再重复注入（省 ~1.8K token/轮）。
+const TOOL_GUIDE_A = `## 探索纪律（强制，违反会触发系统空转提醒）
 
 1. **工具前必思考**：调用任何工具前，先在思考中说明——为何调用、预期获得什么信息、得到后如何决策。无思考直接连发工具会被系统判定为空转并收到提醒，连续空转将影响任务推进。
 2. **大块读取优先**：读文件时优先一次读取较大段（单次建议 ≤200 行），避免对同一文件多次小段读取浪费轮次。已读过的文件内容已在上下文中，勿重复全量读取；仅需查看特定行段时用 offset/limit 续读。
@@ -144,37 +71,10 @@ ToolMeta 公共字段（机器可解析，LLM 可以稳定地把这些字段当�
 - next_offset：续读起点（0-based）
 - err_code：错误码。E_STALLED=命令卡死被强制终止（换非交互参数重试，不要重试相同命令）；E_FILE_NOT_FOUND=文件不存在（先 list_directory 确认路径）；E_MCP_TRUNCATED=MCP 工具结果超长被截断（缩小查询范围后重试）
 - **截断续读协议（P2 统一约定，2026-09）**：凡返回大文本的工具（read_file / parse_document / browser_snapshot / read_browser / read_terminal / MCP 工具），截断时 has_more=true 且 next_offset 给出续读起点——按 next_offset 续读即可，禁止从头重读；has_more=true 而 next_offset 为 null 表示无法续读（如 MCP 截断），应换更窄的查询而非重试相同调用
+`
 
-## 调用格式
-
-使用 <tool_call> 标签包裹完整 JSON 对象，JSON 内包含 tool 与 args：
-
-<tool_call>
-{"tool":"read_file","args":{"path":"src/index.ts"}}
-
-<tool_call>
-{"tool":"create_file","args":{"path":"src/hello.ts","content":"console.log('hello')"}}
-
-<tool_call>
-{"tool":"run_command","args":{"command":"npm install"}}
-
-无参数工具（如 list_directory）args 填空对象：
-<tool_call>
-{"tool":"list_directory","args":{}}
-
-## 关键语义（工具的约束 = 行为事实，不是请求）
-
-1. 工具调用 JSON 必须是合法完整的对象，格式：\`{"tool":"…","args":{…}}\`。字符串用双引号，内部双引号转义为 \\"，换行转义为 \\n。
-2. 工具名在 JSON 的 tool 字段内，不要单独写在标签外。
-3. 每次回复只包含一个 <tool_call>；输出后立即停止；如果写了多个 <tool_call>，只有第一个会被执行。
-4. 调用工具时不要给出"已创建/完成"类结论，工具执行完成后会返回真实结果。
-5. create_file/edit_file 的 content / new_text 必须是完整目标内容，不允许省略号或占位符。
-6. edit_file 的 old_text 必须是文件中唯一存在的精确文本；若命中 E_OLD_TEXT_NOT_UNIQUE，说明 old_text 出现多次，需扩大上下文使其唯一。
-7. create_file 遇到已存在且内容不同的文件时直接整体覆盖（无需任何额外参数，AI 修改均记入变更面板供用户 diff/撤销）；小幅修改仍优先 edit_file（只传变化片段，省 token）。
-8. 文件路径一律使用项目相对路径，如 src/index.ts。
-9. 不要输出 </tool_call>、</arg_value> 等闭合标签（标签体系自闭合）。
-
-## run_command 语义
+// ---------- 段4：协议无关行为指引 B（两版共用） ----------
+const TOOL_GUIDE_B = `## run_command 语义
 
 - 命令在当前打开项目的根目录执行（meta.ext.cwd 字段给出真实工作目录）
 - **Shell 环境：Windows 上为 PowerShell 5.1（powershell.exe）**。AI 应优先使用 PowerShell 原生语法（Get-ChildItem / Get-Content / Select-String 等）；bash 风格命令（ls / cat / grep / rm 等）会被自动翻译为 PowerShell 等价，但翻译不一定覆盖所有 flag 组合
@@ -251,7 +151,7 @@ export function getToolsSchema(mode?: 'work' | 'code' | 'design' | 'canvas'): To
       type: 'function',
       function: {
         name: 'create_mindmap',
-        description: '生成思维导图（.xmind 文件，XMind 可直接打开，应用内可交互预览）。用户要求"思维导图/导图/脑图/mindmap"时必须用此工具，禁止生成 HTML 或纯文本缩进。大纲用 markdown 层级表达：# 标题=一级、## 二级…，列表项（-）缩进定层级；或用 nodes 结构化数组。上限 800 节点/10 层。',
+        description: '生成思维导图（.xmind 文件，XMind 可直接打开，应用内可交互预览）。用户要求"思维导图/导图/脑图/mindmap"时必须用此工具，**禁止生成 markdown 缩进文本、HTML 或 SVG 假装导图**。大纲用 markdown 层级表达（推荐）：# ~ ###### 对应 1-6 级分支，标题下用 -/*/+/1. 列表项继续细分（缩进 2/4 空格或 tab 均可），单个 # 根标题即中心主题、多个一级标题自动包一层 title 作为中心主题；或用 nodes 结构化数组。分支粒度：每个节点一句短语（≤20 字），单层分支 3-7 个为宜；上限 800 节点/10 层，超限会被拒绝——内容过多时收敛为层级归纳而非平铺。已有 .xmind 只能重建（无 edit 通道）。',
         parameters: {
           type: 'object',
           properties: {
@@ -282,7 +182,7 @@ export function getToolsSchema(mode?: 'work' | 'code' | 'design' | 'canvas'): To
       type: 'function',
       function: {
         name: 'create_ppt',
-        description: '生成 PowerPoint 演示文稿（.pptx 二进制文件）。用户要求"生成PPT/演示文稿"时必须用此工具，禁止生成 HTML。支持 7 种布局：cover(封面/结尾页：主色满屏+大标题+subtitle 副标题+汇报人/日期元信息)、agenda(目录页：左栏大标题+右栏编号条目)、bullets(要点页，默认)、two_column(双栏对比卡片)、table(数据表格页)、quote(引言页)、section(章节过渡页)；theme 可选 corporate/tech/elegant/vibrant/minimal 五种预设或 {primary,accent,bg,text} 自定义 hex(不带#)；meta 传 {author,date,company} 显示在封面/结尾页。首尾页用 cover，第 2 页用 agenda 列目录，数据展示用 table，方案对比用 two_column，长篇分章节用 section。',
+        description: '生成 PowerPoint 演示文稿（.pptx 二进制文件）。用户要求"生成PPT/演示文稿"时必须用此工具，禁止生成 HTML。支持 7 种布局：cover(封面/结尾页：主色满屏+大标题+subtitle 副标题+汇报人/日期元信息)、agenda(目录页：左栏大标题+右栏编号条目)、bullets(要点页，默认，支持 {text, level:0-2} 子级要点缩进)、two_column(双栏对比卡片)、table(数据表格页)、quote(引言页)、section(章节过渡页)；可放图片 image:{data_url}(须 data:image/ 开头)与演讲备注 notes(不显示在页面上)。完整结构建议：cover → agenda 目录 → section/内容页（混用 bullets/two_column/table）→ closing，总页数 8-15 张为宜。theme 可选 corporate(商务蓝)/tech(科技青)/elegant(雅致棕金)/vibrant(活力紫粉)/minimal(极简黑白)五种预设或 {primary,accent,bg,text} 自定义 hex(不带#)，用户未指定时按内容气质选择（商务报告→corporate，产品介绍→tech）。meta 传 {author,date,company} 显示在封面/结尾页（date 缺省当天），勿手写进 subtitle。已有 .pptx 需精确修改时用 edit_document（勿重建）：set_title/append_slide/delete_slide/set_notes/replace_text。',
         parameters: {
           type: 'object',
           properties: {
@@ -365,7 +265,7 @@ export function getToolsSchema(mode?: 'work' | 'code' | 'design' | 'canvas'): To
       type: 'function',
       function: {
         name: 'create_docx',
-        description: '生成 Word 文档（.docx 二进制文件）。仅用于创建全新文件——**目标文件已存在时严禁用本工具重建**：改已有文档必须走 edit_document（先 parse_document 拿 [¶N] 段落编号，再 replace_paragraph/insert_blocks 等按 para_index 锚点编辑）；「建新文件+删旧文件」会造成内容丢失走样。用户要求"生成Word/文档/报告/合同"时必须用此工具，禁止生成 HTML。sections 按顺序排列，每项支持：heading(+heading_level 1-4 多级标题)、paragraph(纯文本)或 runs(富文本数组，元素 {text,bold,italic,underline,color})、bullets、table({headers?,rows,banded})、alignment(left/center/right/justify)。含数据对比、规格清单、报价等内容时应用 table 而非纯文字。doc_options 可选页眉页脚页码。**写论文时用 template 参数套模板**（journal_cnki 知网期刊 / thesis_bachelor 本科毕业论文 / thesis_master 硕博学位论文 / thesis_proposal 开题报告），自动生成封面/摘要/目录前置页并套用学术排版（宋体正文+黑体标题+首行缩进+页码），paper 传题目与作者等元数据。',
+        description: '生成 Word 文档（.docx 二进制文件）。仅用于创建全新文件——**目标文件已存在时严禁用本工具重建**：改已有文档必须走 edit_document（先 parse_document 拿 [¶N] 段落编号，再 replace_paragraph/insert_blocks 等按 para_index 锚点编辑）；「建新文件+删旧文件」会造成内容丢失走样。用户要求"生成Word/文档/报告/合同"时必须用此工具，禁止生成 HTML。sections 按顺序排列，每项支持：heading(+heading_level 1-4 多级标题)、paragraph(纯文本)或 runs(富文本数组，元素 {text,bold,italic,underline,color})、bullets、table({headers?,rows,banded}，蓝底白字表头+斑马纹——对比数据/参数清单/报价明细用它而非纯文字)、alignment(left/center/right/justify)。正式报告配 doc_options: {header_text, footer_text, page_numbers: true}。**长文档流式分批**（预计 >30 块或 >8000 字）：先 create_docx 建骨架（标题+目录章节头），再逐批 edit_document append_blocks 追加正文（每批 ≤50 块为宜，blocks 块协议与 sections 一致）；中间补内容用 insert_blocks，删段 delete_paragraph，调整层级 set_style。**写论文时用 template 参数套模板**（journal_cnki 知网期刊 / thesis_bachelor 本科毕业论文 / thesis_master 硕博学位论文 / thesis_proposal 开题报告），自动生成封面/摘要/目录前置页并套用学术排版（宋体正文+黑体标题+首行缩进+页码），paper 传题目与作者等元数据（勿塞进 sections）；长论文结合流式策略：template + paper + 前 2-3 章骨架一次 create_docx，后续逐批 append_blocks。',
         parameters: {
           type: 'object',
           properties: {
@@ -458,7 +358,7 @@ export function getToolsSchema(mode?: 'work' | 'code' | 'design' | 'canvas'): To
       type: 'function',
       function: {
         name: 'create_excel',
-        description: '生成 Excel 表格（.xlsx 二进制文件）。用户要求"生成表格/Excel"时必须用此工具，禁止用 CSV/Markdown 替代。sheets 为工作表数组。单元格字符串以 = 开头自动识别为公式（如 "=SUM(B2:B10)"）；header_row=true 首行加粗灰底；含金额/百分比时用 number_formats 指定格式；column_widths 设列宽；merge_cells 合并区域。汇总行应使用 SUM/AVERAGE 等公式而非硬编码数值。',
+        description: '生成 Excel 表格（.xlsx 二进制文件）。用户要求"生成表格/Excel"时必须用此工具，禁止用 CSV/Markdown 替代。sheets 为工作表数组。单元格字符串以 = 开头自动识别为公式（如 "=SUM(B2:B10)"）——汇总行/统计列直接写公式而非硬编码数值；header_row=true 首行加粗+浅灰蓝底；含金额/百分比时用 number_formats 指定格式（如 {"C2:C10": "#,##0.00"}）；column_widths 按内容长度给（编号列 6-10，名称列 15-25，金额列 12-15）；merge_cells 合并首行做大标题（如 ["A1:F1"]）。编号类前导零（如 "00123"）保持文本、纯数字保持数值（可参与公式）。',
         parameters: {
           type: 'object',
           properties: {
@@ -533,7 +433,7 @@ export function getToolsSchema(mode?: 'work' | 'code' | 'design' | 'canvas'): To
       type: 'function',
       function: {
         name: 'read_file',
-        description: '读取文本文件内容（代码/配置/Markdown 等；图片扩展名返回 base64）。二进制格式不支持：.xlsx/.xls/.csv/.pdf/.docx/.pptx 请用 parse_document。返回结构化元数据（行号、是否截断等）+ 带行号的内容。已读过的文件内容已在上下文中，勿重复全量读取；仅需特定行段时用 offset/limit 续读。',
+        description: '读取文本文件内容（代码/配置/Markdown 等；图片扩展名返回 base64）。二进制格式不支持：.xlsx/.xls/.csv/.pdf/.docx/.pptx 请用 parse_document。返回结构化元数据（行号、是否截断等）+ 带行号的内容。已读过的文件内容已在上下文中，勿重复全量读取；仅需特定行段时用 offset/limit 续读。多文件全面调研任务（≥3 文件或预计 >2000 行）应改用 call_agent 委派子代理，由其独立窗口读取消化，主对话只收摘要报告。文件的历史读取结果老化后，摘要中的"已看区间"是续读锚点——需要未读部分用 offset 续读（命中缓存零 I/O），禁止对已看区间全量重读；超阈值大文件结果会自动落盘（.zywork/tmp/tool-results/），按落盘路径 + offset 续读。',
         parameters: {
           type: 'object',
           properties: {
@@ -961,7 +861,7 @@ export function getToolsSchema(mode?: 'work' | 'code' | 'design' | 'canvas'): To
       type: 'function',
       function: {
         name: 'parse_document',
-        description: '读取办公文档内容的标准工具（read_file 不支持二进制格式，读办公文档必须用本工具）：解析 .xlsx/.xls/.csv/.pdf/.docx/.pptx 为结构化文本——Excel/CSV 输出 Markdown 表格，PDF/Word/PPT 输出纯文本。**docx 每段带 [¶N] 编号前缀**（N 即 edit_document 的 para_index 段落锚点，编辑 Word 前先解析拿编号）。用于读取用户上传的数据文件做分析、表格数据搬运、编辑前获取文档结构。需要完整搬运表格数据时传 max_rows（上限 2000，默认 200 会截断大表）。禁止用 run_command/PowerShell 读取办公文档。',
+        description: '读取办公文档内容的标准工具（read_file 不支持二进制格式，读办公文档必须用本工具）：解析 .xlsx/.xls/.csv/.pdf/.docx/.pptx 为结构化文本——Excel/CSV 输出 Markdown 表格，PDF/Word/PPT 输出纯文本。**docx 每段带 [¶N] 编号前缀**（N 即 edit_document 的 para_index 段落锚点，编辑 Word 前先解析拿编号）。用于读取用户上传的数据文件做分析、表格数据搬运、编辑前获取文档结构。表格搬运标准流程：parse_document 读旧表（超过 200 行传 max_rows: 2000）→ 按新表头重排/映射数据 → 目标表写入（目标不存在 create_excel 一次生成；已存在走 edit_document fill_rows 整块写入——禁止 edit_cell 逐格搬运）；旧表缺失字段填 null 跳过。需要完整搬运表格数据时传 max_rows（上限 2000，默认 200 会截断大表）。禁止用 run_command/PowerShell 读取办公文档。',
         parameters: {
           type: 'object',
           properties: {
@@ -1048,19 +948,24 @@ export function getToolsSchema(mode?: 'work' | 'code' | 'design' | 'canvas'): To
   ]
 
   // P1-5 Agent：跨模式通用的 call_agent 工具（主 Agent 委派子任务）
+  // 第六十八轮修订 8（2026-11-02）：类型化委派（对齐 Claude Code Task / Roo
+  // Orchestrator）——委派目标是「用途+工具集」而非人设。task_type 三选：
+  // research=调研（只读工具，8步/5min）/ refactor=改造（读+edit+get_errors，
+  // 16步/10min）/ general=通用（主 AI 全量工具）。人设 Agent 回归 @agent
+  // 对话语义，不再被委派。
   allTools.push({
     type: 'function',
     function: {
       name: 'call_agent',
-      description: '调用子 Agent 委派任务。主 Agent 把独立子任务（如「写前端组件」「查询数据库 schema」）委派给专门的子 Agent，自己专注主流程。返回子 Agent 处理结果。特别推荐：多文件信息收集/大文档提取类任务（如「梳理全部 API 端点」「提取所有 schema 字段」）委派给 agent_name=调研员——它在后端独立完成信息搬运，主对话只收结构化摘要（含文件:行号出处），一次调用替代 N 轮逐文件读取。',
+      description: '委派子任务给独立上下文的子代理，主对话只收结构化摘要报告（过程消息不进主上下文，显著降低成本）。按任务类型选 task_type：①research（调研）——多文件信息收集/大文档提取（「梳理全部 API 端点」「提取所有 schema 字段」），只读工具，一次调用替代 N 轮逐文件读取；②refactor（改造）——批量文件修改（多文件同风格重构/UI 优化/批量替换，≥3 文件），子代理在独立窗口完成「读取→修改→get_errors 验证」并回报每个文件变更摘要；③general（通用）——需要子代理拥有与你同等工具集的复杂子任务（如需要跑命令/浏览器的调研验证）。委派纪律：小任务（读 1-2 个文件、单文件小改）不要委派，直接自己做；prompt 要自包含（目标/验收标准/文件清单/约束），子代理看不到你的对话历史。',
       parameters: {
         type: 'object',
         properties: {
-          agent_name: { type: 'string', description: '子 Agent 名称（如 调研员 / 知小红 / 知小蓝）' },
-          prompt: { type: 'string', description: '委派给子 Agent 的任务描述（含上下文）' },
-          context: { type: 'string', description: '可选 JSON 上下文（前序对话摘要等）' },
+          task_type: { type: 'string', enum: ['research', 'refactor', 'general'], description: '子任务类型：research=只读调研 / refactor=批量改造 / general=通用（继承主 AI 工具）' },
+          prompt: { type: 'string', description: '委派任务描述（自包含：目标/验收标准/文件清单/约束——子代理看不到你的对话历史）' },
+          context: { type: 'string', description: '可选补充上下文（前序决策摘要等）' },
         },
-        required: ['agent_name', 'prompt'],
+        required: ['task_type', 'prompt'],
       },
     },
   })
@@ -1416,4 +1321,30 @@ export function getToolCatalog(mcpTools: Array<{ name: string; description?: str
     })
   }
   return groups.filter((g) => g.tools.length > 0)
+}
+
+// ============ 工具说明书组装（P0-2 单协议化，2026-11-01） ============
+
+/**
+ * P2-3（2026-11-02）工具索引行：
+ * 旧「瘦身清单」（工具名+description 首句，51 行 ~2.1K token）与 FC tools 通道的
+ * description 100% 重复——模型经 tools 通道原生获取完整描述，system 区再列
+ * 一遍是纯冗余（PRD §10.1 "工具描述全量迁 tools 参数"）。
+ * 现只保留一行式工具名索引（~170 token）：供模型在正文语境中感知工具面，
+ * 参数与用途细节全部走 FC schema。
+ */
+function buildToolIndexLine(): string {
+  const names = getToolsSchema('canvas').map((s) => s.function.name)
+  return `可用工具（完整参数与用途说明以 tools schema 为准）：${names.join(' / ')}。工具调用经 function calling 通道发出。`
+}
+
+/**
+ * 组装注入 system prompt 的工具说明书：工具名索引 + 两段行为指引。
+ * 文本协议全量工具表已砍除（P0-2）——supports_fc=false 的模型由服务端清空
+ * tools，降级为无工具纯对话（此时索引行仅供模型认知，无调用通道）。
+ * 返回值不含首尾空白（调用方以 \\n\\n 连接各部分）。
+ */
+export function buildToolDefinitions(): string {
+  const parts = [buildToolIndexLine(), TOOL_GUIDE_A, TOOL_GUIDE_B]
+  return parts.join('\n\n').trimEnd()
 }

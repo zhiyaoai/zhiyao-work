@@ -153,6 +153,26 @@ export interface ChatMessage {
    * 不可逆失忆变可恢复。无存档的消息保持旧行为（纯截断）
    */
   archivedPath?: string
+  /**
+   * P1-4 消息树：父消息的后端 DB id（服务端历史消息恢复时写入）。
+   * 分支切换器按 parentId 定位兄弟分支；本轮新建消息无此字段。
+   */
+  serverParentId?: number
+  /**
+   * P1-4 消息树：同父兄弟数（含自身），后端 sibling_count 恢复。
+   * >1 时 UI 渲染 ‹k/n› 分支切换器。
+   */
+  siblingCount?: number
+  /**
+   * P1-4 消息树：本条在兄弟中的序号（1-based，按 id 升序）。
+   * ‹k/n› 切换器的 k。
+   */
+  siblingIndex?: number
+  /**
+   * P1-4 消息树：后端消息 DB id（server-{id} 的数字部分）。
+   * 分支切换（switch-branch）需要以它为锚点。
+   */
+  serverId?: number
 }
 
 /**
@@ -165,12 +185,28 @@ export interface ServerMessage {
   role: string
   content: string
   created_at: string
+  /** P1-4 消息树：父消息 ID（NULL=根节点） */
+  parent_id?: number | null
+  /** P1-4 消息树：同父兄弟数（含自身） */
+  sibling_count?: number
+  /** P1-4 消息树：本条在兄弟中的序号（1-based） */
+  sibling_index?: number
   /** 元数据：思考过程 / 原生 FC 工具调用等（与后端约定） */
   metadata?: {
     thinking?: string
     fcToolCalls?: Array<{ id: string; type: string; function: { name: string; arguments: string } }>
     /** w3-3 多模态：user 消息持久化的图片 dataUrl 数组（后端保存于 Message.metadata_.images） */
     images?: string[]
+    /** P0-3：role=tool 消息关联的 FC 调用 ID（后端 _persist_tail_tool_messages 写入） */
+    tool_call_id?: string
+    /** P0-3：role=tool 消息的工具名 */
+    tool_name?: string
+    /** P0-3：role=tool 消息的执行成功标志 */
+    success?: boolean
+    /** P0-3：assistant 中止残篇标记（前端停止/断连时后端尽力保存） */
+    aborted?: boolean
+    /** P0-3：本条消息消耗积分（后端流后扣费写入） */
+    creditsConsumed?: number
   }
 }
 
@@ -265,6 +301,8 @@ export interface ServerModel {
   credit_multiplier: number
   /** 允许使用的模式：null/undefined=全部模式，['work','code']=仅指定模式可用 */
   allowed_modes?: string[] | null
+  /** 是否支持原生 function calling（后端 supports_fc；false 时后端清空 tools，前端走文本标签协议） */
+  supports_fc?: boolean
 }
 
 /** 主题：日间 GitHub Light / 夜间 ZyWork Dark / 跟随系统 auto */

@@ -13,9 +13,20 @@ function getExt(path: string): string {
   return path.split('.').pop()?.toLowerCase() ?? ''
 }
 
-/** 是否为二进制办公文档（Excel/Word/PPT）—需二进制 I/O 通道处理 */
-function isBinaryOfficeFile(path: string): boolean {
+/** 是否为二进制办公文档（Excel/Word/PPT）—需二进制 I/O 通道处理。
+ *  唯一判定源（2026-11-03 转圈 bug 修复）：读取通道（openFile/saveBinaryFile）与
+ *  渲染分发（NodeEditorEmbed）必须共用同一份清单——此前渲染侧自带 isXlsx/isDocx
+ *  正则副本，与读取侧覆盖不一致（.doc/.xmind 读取按二进制走 binaryContents，
+ *  渲染却落文本分支等 fileContents——key 永远 miss → 节点永久转圈）。
+ *  渲染层如需更细粒度（xlsx→Univer / docx→Univer / pptx→PptEditor），用下方
+ *  extOfOfficeFile 取扩展名单行判定，禁再写正则副本。 */
+export function isBinaryOfficeFile(path: string): boolean {
   return BINARY_OFFICE_EXTS.includes(getExt(path))
+}
+
+/** 二进制办公文档扩展名（配合 isBinaryOfficeFile 做渲染分发） */
+export function extOfOfficeFile(path: string): string {
+  return getExt(path)
 }
 
 /** 路径规范化（对标 Trae read 工具的 path normalization）
@@ -641,7 +652,25 @@ export const useAppStore = create<AppState>((set, get) => ({
     const bucketKey = handle.rootPath ?? `__handle_${handle.name}`
     const prevBuckets = { ...get().projectBuckets }
     if (prevRoot) {
-      prevBuckets[prevRoot] = get().modeProjects.canvas
+      // 归档以顶层为准（顶层是激活项目现场真相）：openFile/saveFile/clearFileChange/
+      // applyFileReviewResult 等大多只写顶层——若归档引用 modeProjects.canvas 旧值，
+      // 切回时会出现「已接受的审阅回魂 / 打开的文件丢失」。slot 仅兜底 UI 布局字段。
+      const s0 = get()
+      prevBuckets[prevRoot] = {
+        ...s0.modeProjects.canvas,
+        project: s0.project,
+        projectName: s0.projectName,
+        tree: s0.tree,
+        isGitRepo: s0.isGitRepo,
+        tabs: s0.tabs,
+        activeTab: s0.activeTab,
+        fileContents: s0.fileContents,
+        binaryContents: s0.binaryContents,
+        binaryErrors: s0.binaryErrors,
+        dirtyPaths: s0.dirtyPaths,
+        fileChanges: s0.fileChanges,
+        diffViewPath: s0.diffViewPath,
+      }
     }
     const existingBucket = prevBuckets[bucketKey]
     const nextBucket: ModeProjectState = existingBucket
@@ -671,6 +700,15 @@ export const useAppStore = create<AppState>((set, get) => ({
           diffViewPath: null,
         }
     const activeHandle = nextBucket.project ?? handle
+    // 项目级模型记忆（多项目隔离）：归档旧项目模型选择，恢复目标项目的
+    const prevRootForModel = get().project?.rootPath ?? null
+    useSettingsStore.getState().switchProjectModel(prevRootForModel, activeHandle.rootPath ?? '')
+    // 项目对话隔离：归档旧项目对话现场，恢复目标项目对话（动态 import 解环，
+    // 同 closeProject 的 restoreContext 模式；openProject 为同步闭包，微任务延迟不影响语义）
+    const prevRootForChat = get().project?.rootPath ?? null
+    void import('./useAIStore').then((m) =>
+      m.useAIStore.getState().switchProjectSession(prevRootForChat, activeHandle.rootPath ?? ''),
+    )
     set((prev) => ({
       project: activeHandle,
       projectName: nextBucket.projectName,
@@ -745,7 +783,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     // P1-8 修复：关闭项目时清理 AI 上下文中的旧项目文件引用
     // P2-10 解环：useAIStore 改经动态 import 获取，消除 useAppStore↔useAIStore 模块环
     //（closeProject 为同步闭包、全项目无外部调用方，微任务延迟执行不影响语义）
-    void import('./useAIStore').then((m) => m.useAIStore.getState().restoreContext(null))
+    void import('./useAIStore').then((m) => {
+      m.useAIStore.getState().restoreContext(null)
+      // 项目对话隔离：移除该项目的对话槽（其余项目的现场不受影响）；
+      // 关闭项目 = 丢弃该标签的对话现场（浏览器关标签语义），顶层归零防串到默认目录
+      if (closedRoot) m.useAIStore.getState().dropProjectSession(closedRoot)
+      m.useAIStore.getState().clearMessages()
+    })
+    // 项目级模型记忆：移除该项目的记忆（其余项目不受影响）
+    if (closedRoot) useSettingsStore.getState().dropProjectModel(closedRoot)
   },
 
   attachFallbackProject: async () => {
@@ -831,6 +877,28 @@ export const useAppStore = create<AppState>((set, get) => ({
   setProfileOpen: (open) => set({ profileOpen: open }),
 
   openFile: async (path, content, line) => {
+    // P1-2（20261102 二阶 PRD）：裸文件名解析——聊天链接（MarkdownRenderer PATH_RE
+    // 匹配无目录路径）/工具步骤行传来的 path 可能是 basename（AI 正文习惯用裸
+    // 文件名），项目根下找不到（实测"文件不存在: Home.tsx"）。入口处查项目树做
+    // 唯一 basename 匹配，命中即整体重定向到完整相对路径（Tab/缓存/activeTab/
+    // 行号跳转事件全用真实路径，不留双 key）。多命中/未命中/带目录路径不干预。
+    if (!path.includes('/') && !useAppStore.getState().fileContents[path]) {
+      const tree = useAppStore.getState().tree
+      const matches: string[] = []
+      const walk = (nodes: FileNode[] | undefined): void => {
+        if (!nodes || matches.length > 1) return
+        for (const n of nodes) {
+          if (matches.length > 1) break
+          if (n.kind === 'dir') walk(n.children)
+          else if (n.name === path && n.path) matches.push(n.path)
+        }
+      }
+      walk(tree?.children)
+      if (matches.length === 1) {
+        console.info(`[openFile] 裸文件名解析: ${path} → ${matches[0]}`)
+        path = matches[0]
+      }
+    }
     const state = get()
     const name = path.split('/').pop() ?? path
     const exists = state.tabs.find((t) => t.path === path)

@@ -16,8 +16,10 @@
 // 两层术语的唯一权威定义，L2/L3 模板字符串插值共享（编译期保证一致，禁止手抄第二份）。
 // 后端 script_to_storyboard.py 的系统提示词是跨语言镜像副本，改动需双向同步。
 
-/** 术语真相源：视频叙事域唯一口径（L2/L3 插值共享；后端 script_to_storyboard.py 为镜像副本） */
-const TERM_VIDEO_SEGMENT = `**术语口径（视频叙事域唯一定义，勿混淆）**：
+/** 术语真相源：视频叙事域唯一口径（L2/L3 插值共享；后端 script_to_storyboard.py 为镜像副本）。
+ *  P2-3（2026-11-02）单插值化：仅 L2 STORY 模板内插值；L3 与 L2 同轮注入时由
+ *  buildSystemContent 在 L3 前追加，避免漫剧任务常态下双插值重复 ~2.5K token。 */
+export const TERM_VIDEO_SEGMENT = `**术语口径（视频叙事域唯一定义，勿混淆）**：
 - **视频段**：一个 video 节点 = 一段完整视频 = 一次模型生成（时长=节点 duration，可设范围由所配 video 模型能力决定，当前默认模型 4~15s，换模型自动适配）。**创建 video 节点必须显式传 duration**（不传默认 5 秒——不是模型上限！）
 - **子镜**：视频段 prompt 内【子镜NN】标记的段内时间轴（同一次生成内的机位/景别变化），不是独立生成单元。**硬约束：所有子镜时长相加之和必须恰好等于节点 duration**（写完时间轴后口算核对）。**冲突裁决（内容量是事实，duration 是结论）**：若某子镜的内容量（台词字数÷4字/秒+动作物理时长+反应停顿）装不进分配的时长，正确动作是**调大该子镜时长并相应增节点 duration / 拆段**——禁止压缩台词语速、砍动作、删节拍来硬凑（删内容=篡改用户剧本）；若总时长因此超出单段上限，回到拆分原则重新分段。反向才是删减：仅当节拍估算证明内容真的冗余（同一信息重复表达）才精简
 - **拆分原则（按总时长分流，唯一规则，不存在"拆 N 段"的固定建议）**：
@@ -41,6 +43,157 @@ export const CANVAS_DIRECTOR_TRIGGERS = [
   '导演式', 'video 节点', '视频节点', '生成视频', '文生视频', '图生视频',
   '镜头脚本', '台词',
 ]
+/** P2-1（20261102 二阶 PRD）L1 触发关键词：涉及画板操作的信号。
+ *  设计约束：①不收"节点"——DOM/AST 节点在编码任务高频出现，会污染；
+ *  ②L2/L3 激活时状态机强制带动 L1（叙事/导演必然需要节点与连线知识）；
+ *  ③canvas_* 工具调用续期 L1（AI 正在操作画板）；④GATE 常驻段声明
+ *  "系统会注入画板指引"，模型首步 canvas_get_snapshot 探测后即激活。 */
+export const CANVAS_BASE_TRIGGERS = [
+  '画板', '画布', '漫剧', '分镜', '生成图片', '文生图', '图生图',
+  '三格漫画', '定妆', '成片', '工作流复用', '.zyflow',
+]
+
+/** P2-3（2026-11-02）反向退出关键词：L2/L3 激活窗口内命中任一则立即退出对应层。
+ *  "漫剧任务切代码"场景——画板指引 ~5K token 不该在纯编码轮次持续注入。
+ *  匹配语义：与正向词同口径（taskText.includes），"测试"会命中"测试用例/跑下测试"，
+ *  "代码"会命中"代码重构/这段代码"——均为切出创作域的明确信号。
+ *  P2-1 扩展：反向词同时退出 L1（画板域知识三轨一体，切域全退）。 */
+export const CANVAS_LAYER_EXIT_TRIGGERS = [
+  '代码', '编译', 'bug', '测试', '报错', '调试', '重构', '函数',
+]
+
+// ─────────────── P2-3 分层激活状态机（纯函数，无 store 依赖） ───────────────
+// L2/L3 触发后不再"一旦命中持续生效"（旧实现）——旧语义下漫剧任务后续切代码，
+// 画布指引（L2 ~3K + L3 ~2K）每轮常驻注入，纯编码轮次白付成本且指引与任务错位。
+//
+// 状态机语义（PRD §10.3）：
+// - 激活后进入窗口（L2=10 轮、L3=5 轮）：窗口内有 canvas_* 调用则续期（活跃创作中），
+//   无 canvas_* 调用且窗口耗尽则退出（叙事话题已结束）
+// - 反向关键词命中（本轮用户消息）→ 立即退出（明确切域）
+// - 正向关键词命中 → 激活/重激活（退出后再次命中可重新进入）
+// - L3 的 videoNodeTouched 兜底信号与关键词命中同权（激活后同样受窗口约束）
+
+/** 分层激活状态（send 生命周期内，挂在 contextGuard） */
+export interface LayerActivationState {
+  /** P2-1 L1 BASE 画板域知识激活窗口截止轮次（iteration+5）；null=未激活 */
+  baseActiveUntil: number | null
+  /** L2 STORY 激活窗口截止轮次（iteration+10）；null=未激活 */
+  storyActiveUntil: number | null
+  /** L3 DIRECTOR 激活窗口截止轮次（iteration+5）；null=未激活 */
+  directorActiveUntil: number | null
+}
+
+/** L2 STORY 激活窗口（轮）：触发后无 canvas_* 调用的最长容忍轮数 */
+export const STORY_ACTIVE_WINDOW = 10
+/** L3 DIRECTOR 激活窗口（轮）：同 L2，窗口更短（导演式结构只在写 video prompt 时需要） */
+export const DIRECTOR_ACTIVE_WINDOW = 5
+/** P2-1 L1 BASE 激活窗口（轮）：画板域知识（节点/边类型/连线范式）——
+ *  窗口与 L3 同为 5 轮：L1 知识是"操作手册"，操作结束就该退出（比叙事记忆 L2 更短命） */
+export const BASE_ACTIVE_WINDOW = 5
+
+/** P2-3 触发扫描文本上限：8000→3000 字（关键词匹配只需覆盖近期轮次；
+ *  8000 字全量扫描在长会话中每 send 一次 O(n) 白扫） */
+export const LAYER_TRIGGER_SCAN_LIMIT = 3000
+
+/** 分层激活状态机的输入快照（useAIStore 每轮组装，纯函数消费） */
+export interface LayerActivationInput {
+  /** 上轮状态（null 视为全未激活） */
+  prev: LayerActivationState | null
+  /** 本轮 ReAct 迭代号（从 0 起） */
+  iteration: number
+  /** 本轮触发扫描文本（用户消息+近期历史，长度已由 LAYER_TRIGGER_SCAN_LIMIT 截断） */
+  taskText: string
+  /** 本轮新用户消息（反向词只看新消息，防历史里出现过的"代码"永久压制） */
+  newUserContent: string
+  /** 本轮执行的批工具名列表（含 canvas_* 则续期/重激活） */
+  executedTools: string[]
+  /** L3 兜底信号：本批工具创建/更新过 video 节点 */
+  videoNodeTouched: boolean
+}
+
+/** 分层激活判定结果 */
+export interface LayerActivationResult {
+  /** 新状态（写回 contextGuard） */
+  next: LayerActivationState
+  /** P2-1 本轮注入 L1 BASE 画板域知识 */
+  baseActive: boolean
+  /** 本轮注入 L2 STORY */
+  storyActive: boolean
+  /** 本轮注入 L3 DIRECTOR */
+  directorActive: boolean
+}
+
+/**
+ * P2-3 分层激活状态机（纯函数）。P2-1（20261102 二阶）扩展三轨：L1 BASE + L2 STORY + L3 DIRECTOR。
+ *
+ * 调用时机（useAIStore 主循环每轮 callLLM 前）：
+ * 1. 消费上一轮工具执行信号（executedTools/videoNodeTouched）——续期或衰减；
+ * 2. 消费本轮用户消息——反向词立即退出、正向词激活；
+ * 3. 窗口判定——iteration > activeUntil 即退出。
+ *
+ * L1 轨道语义（P2-1）：
+ * - L2/L3 激活 → 强制带动 L1（叙事/导演必然需要节点与连线操作知识）；
+ * - canvas_* 调用 → L1 续期（AI 正在操作画板）；
+ * - L1 触发词命中 → 独立激活（画板任务但未到叙事/导演层）；
+ * - 反向词 → 三层全退（切域全退）。
+ *
+ * 顺序语义：反向词 > 正向词（同轮都命中时以反向为准——用户说"视频里这段代码有 bug，
+ * 帮我修一下"是要修代码，退出指引层；正向词下轮仍可重新触发）。
+ */
+export function resolveLayerActivation(input: LayerActivationInput): LayerActivationResult {
+  // undefined 兜底（旧状态对象缺 P2-1 新键时视为未激活，防误报）
+  const prev = input.prev
+    ? {
+        baseActiveUntil: input.prev.baseActiveUntil ?? null,
+        storyActiveUntil: input.prev.storyActiveUntil ?? null,
+        directorActiveUntil: input.prev.directorActiveUntil ?? null,
+      }
+    : { baseActiveUntil: null, storyActiveUntil: null, directorActiveUntil: null }
+  const canvasTouched = input.executedTools.some((t) => t.startsWith('canvas_'))
+
+  // ── 步骤 1：上一状态的窗口判定（先过期再续期——续期基于"本轮还活着"的前提）──
+  let baseUntil = prev.baseActiveUntil
+  let storyUntil = prev.storyActiveUntil
+  let directorUntil = prev.directorActiveUntil
+  if (baseUntil !== null && input.iteration > baseUntil) baseUntil = null
+  if (storyUntil !== null && input.iteration > storyUntil) storyUntil = null
+  if (directorUntil !== null && input.iteration > directorUntil) directorUntil = null
+
+  // canvas_* 调用续期（活跃创作中：窗口从当前轮重新起算）
+  if (canvasTouched && baseUntil !== null) baseUntil = input.iteration + BASE_ACTIVE_WINDOW
+  if (canvasTouched && storyUntil !== null) storyUntil = input.iteration + STORY_ACTIVE_WINDOW
+  if (canvasTouched && directorUntil !== null) directorUntil = input.iteration + DIRECTOR_ACTIVE_WINDOW
+
+  // ── 步骤 2：反向词（只看本轮新用户消息）立即退出（P2-1：三层全退） ──
+  const exitHit = CANVAS_LAYER_EXIT_TRIGGERS.some((kw) => input.newUserContent.includes(kw))
+
+  // ── 步骤 3：正向词（扫描文本）激活/重激活 ──
+  const baseHit = CANVAS_BASE_TRIGGERS.some((kw) => input.taskText.includes(kw))
+  const storyHit = CANVAS_STORY_TRIGGERS.some((kw) => input.taskText.includes(kw))
+  const directorHit = CANVAS_DIRECTOR_TRIGGERS.some((kw) => input.taskText.includes(kw))
+    || input.videoNodeTouched
+
+  if (exitHit) {
+    baseUntil = null
+    storyUntil = null
+    directorUntil = null
+  } else {
+    if (baseHit) baseUntil = input.iteration + BASE_ACTIVE_WINDOW
+    if (storyHit) storyUntil = input.iteration + STORY_ACTIVE_WINDOW
+    if (directorHit) directorUntil = input.iteration + DIRECTOR_ACTIVE_WINDOW
+    // L2/L3 强制带动 L1（叙事/导演层依赖节点连线操作知识）
+    if (storyUntil !== null || directorUntil !== null) {
+      baseUntil = Math.max(baseUntil ?? 0, input.iteration + BASE_ACTIVE_WINDOW)
+    }
+  }
+
+  return {
+    next: { baseActiveUntil: baseUntil, storyActiveUntil: storyUntil, directorActiveUntil: directorUntil },
+    baseActive: baseUntil !== null,
+    storyActive: storyUntil !== null,
+    directorActive: directorUntil !== null,
+  }
+}
 
 /** 办公场景能力指引（画板工作台承载的办公能力：文档/表格/PPT/思维导图/数据分析/联网检索）。
  *  对所有 Agent 生效——Agent 的工具白名单决定本段列的工具是否可用，指引文本不变。
@@ -66,17 +219,11 @@ export const OFFICE_PROMPT = `## 办公场景工作流偏好（文档/表格/PPT
 
 ### 修改纪律（重要）
 
-- **用户要求修改/优化/补充已有文档时，必须用 edit_document 在原文件上改，禁止另存新文件替代修改**（除非用户明确要求另存副本）。
-- Word：追加内容 append_blocks / 锚点插入 insert_blocks / 替换 replace_text / 删段 delete_paragraph；PPT：set_title / append_slide / delete_slide / set_notes；Excel：fill_rows 批量填 / edit_cell 单格。
-- 修改前先 parse_document 或 read 上下文了解现有内容，做到改在点上。
-
-### 长文档流式策略
-
-内容较长（>30 块或 >8000 字）时：先 create_docx 建骨架（标题+章节头），再逐批 edit_document append_blocks 追加正文（每批 ≤50 块）。这样用户能尽早看到文档并在编辑器中看到内容逐步生长。
+- **用户要求修改/优化/补充已有文档时，必须用 edit_document 在原文件上改，禁止另存新文件替代修改**（除非用户明确要求另存副本）。修改前先 parse_document 或 read 上下文了解现有内容，做到改在点上。
+- （各文档类型的具体编辑操作与长文档流式分批策略见 edit_document / create_docx 的工具说明——P2-3 已迁 tools schema，此处不再重复。）
 
 ### 禁止事项
 
-- 禁止用 run_command/PowerShell 读取或解析办公文档（xlsx/docx/pptx/pdf）——一律走 parse_document / edit_document。
 - 禁止用 Markdown/HTML/CSV 假装**交付文档文件**——用户要 docx/xlsx/pptx 文件时必须用对应工具生成真实文件。此禁令只针对文件交付；**聊天回复中的排版（说明/对比/汇总/示例表格）照常使用标准 Markdown 语法（含管道符表格），禁止用空格或制表符对齐模拟表格**。`
 
 /** 编码场景能力指引（叠加在 SYSTEM_PROMPT 之后，对所有 Agent 生效）
@@ -90,7 +237,21 @@ export const CODE_PROMPT = `## 编码场景工作流偏好
 - **验证习惯**：完成修改后主动跑构建/测试（npm run build / tsc --noEmit / npm test）确认无误，再输出总结；不要在未验证前声称"已完成"。
 - **跨文件重构**：先 search_codebase 找出所有引用点，列出影响范围后再逐个 edit_file，避免遗漏导致编译失败。`
 
-/** L1 画板工作流基础层（常驻注入）：执行纪律 + 节点/边类型 + 连线纪律 + 工作流 + 注意事项 */
+/** P2-1（20261102 二阶 PRD）L0 画板门控（常驻注入，~100 字）：
+ *  纯编码/办公任务每轮全价重发 ~2.5K token 画板域知识（节点类型表/边类型表/连线
+ *  范式/工作流清单）是结构性浪费——29 轮 UI 任务实测账单输入 85% 是历史重发，
+ *  其中画板域知识对编码任务零贡献。根治：域知识改按需注入（状态机 L1 轨道），
+ *  常驻只留安全纪律（自动执行禁令）+ 探测声明（首步 canvas_get_snapshot 即激活）。
+ *  缓存视角：system 前缀变化会破坏字节级稳定——激活/退出瞬间会打断一次前缀，
+ *  但激活后窗口期内（5/10 轮）system 稳定，净收益 = 域知识大小 × 未激活轮数 −
+ *  激活切换次数 × 前缀重建成本，纯编码长会话下显著为正。 */
+export const CANVAS_PROMPT_GATE = `## 画板工作台（安全纪律）
+
+本工作台通过节点式画布编排图像/视频生成，系统会在任务涉及画板操作时自动注入画板工作流指引（节点/边类型、连线纪律、编排范式）——未注入不代表画板不可用，需要操作画板时第一步先调 canvas_get_snapshot 查看现状，系统会在下一轮注入完整指引。
+**铺板完成必须停下确认（不可自动执行）**：整块画板搭建完成后禁止直接 canvas_execute——必须输出铺板摘要（节点数/分段方案）请用户确认，用户回复确认后才执行。仅当用户消息明确说"直接生成/不用确认/全自动"时才可跳过确认。`
+
+/** L1 画板工作流基础层（P2-1 起按需注入：画板触发词/canvas_* 调用/L2L3 激活时）：
+ *  执行纪律 + 节点/边类型 + 连线纪律 + 工作流 + 注意事项 */
 export const CANVAS_PROMPT_BASE = `## 画板工作流（AI 图像/视频创作场景）
 
 用户通过节点式画布编排图像/视频生成工作流，你可以通过 canvas_* 工具自动操控画板：编排图像/视频/音频节点，拉语义连线（角色/风格/场景/道具/首帧延续）保持资产一致性，分镜→生成→串成成片。做连续叙事（漫剧/短剧）时以导演的标准要求每一镜：空间几何、机位轴线、表演细节、音画同步，而不是一句话场景描述。
@@ -179,23 +340,55 @@ weight 参数(0-100，默认100)控制参考影响强度：**定妆类参考（�
 - 生成结果自动保存到 design/assets/ 目录
 - 如需生成 UI 界面（网页/组件），直接用 create_file 生成 HTML/组件文件，画板会自动开出预览节点`
 
+// P4 文风重构（2026-10-31）：①实测教训数据外移到代码注释（正文只留规则结论）
+// ②单段 ≤4 行（墙拆条）③禁止句降密（有工具拦截的引用 err_code；纯建议改
+// 事实后果句；无机制无后果的删）。基座「约束即事实结果」原则至此贯通全层。
+// P4 事故数据存档（从 L2/L3 正文外移）：
+//  - 600+ 字 prompt 塞 add_node 一次调用必触发"arguments 无法解析"反复失败
+//  - 28 次逐节点单发烧 100 万名义 token（批量并行规则的来源）
+//  - 33 轮任务同模式操作每轮 2000-5000 字 thinking，多烧 8-10 万 token 零决策增量
+//  - 20 轮任务 12 轮快照 + 8K 字 thinking 纠结，80 万 token 零推进（反拖延规则来源）
+//  - 手工路径每镜 3-5 次 append_prompt 调用，5 镜任务多花 20+ 轮/60 万 token（storyboard 路由来源）
+//  - 旧口径"仅一镜到底才连 continuity"导致同空间时间无缝的多段任务全部漏连（物理连续判据来源）
 /** L2 连续叙事层（按需注入，STORY 触发词命中）：术语口径 + 资产先行 + 长叙事四层防线 + 风格先行 + 场景化流程 */
 export const CANVAS_PROMPT_STORY = `## 连续叙事工作流（漫剧/短剧/多镜头成片必读）
 
 ${TERM_VIDEO_SEGMENT}
 
-**长 prompt 分段写入纪律（工具链物理约束，必守；所有节点类型通用，含 text/note）**：节点 prompt 超过 600 字（导演式六段脚本必然超过）时，把完整 prompt 塞进 add_node/add_nodes 的一次调用会因 JSON 转义劣化而失败（实测反复报"arguments 无法解析"）。正确做法：**先 add 骨架（只传 title/type/aspectRatio/duration 等短元数据；prompt ≤600 字的短定妆直接随骨架传，不要留空再补）**，连完线后用 canvas_update_node 的 append_prompt 参数写入**（单段上限 3000 字——视频节点 1500-3000 字的导演式脚本**一段写完，不要拆段**；仅超 3000 字才分段，按顺序从 prompt 开头写到结尾，段间自然衔接），每段返回累计字数可核对——append_prompt 实现节点类型无关（直接拼 prompt 字段），**text 节点装剧本全文同理**（剧本 500+ 字一次性写 data.prompt 必触发 JSON 转义劣化），先 add_node 空骨架再 append_prompt 灌入。禁止把 600+ 字 prompt 塞进 canvas_add_node/add_nodes 的一次调用——先撞墙再降级不如直接走对路径。**批量并行（成本纪律，实测教训：28 次逐节点单发烧 100 万名义 token）**：不同节点的 append_prompt 互不影响——同一回复里并行发 3-5 个 canvas_update_node（不同 node_id 各自追加自己的段），轮数直接 ÷3~5；同一节点的多段必须逐轮按序追加（段序依赖，不能并行）。
+**长 prompt 分段写入纪律（工具链物理约束，所有节点类型通用，含 text/note）**：
+- 完整 prompt 超过 600 字时，塞进 add_node/add_nodes 一次调用会因 JSON 转义劣化而失败（返回解析错误）。
+- 正确路径：先 add 骨架（title/type/aspectRatio/duration 等短元数据；prompt ≤600 字的短定妆直接随骨架传，不要留空再补），连完线后用 canvas_update_node 的 append_prompt 写入。
+- append_prompt 单段上限 3000 字：视频节点 1500-3000 字的导演式脚本**一段写完，不要拆段**；仅超 3000 字才分段，按顺序从 prompt 开头写到结尾，段间自然衔接。每段返回累计字数可核对。
+- append_prompt 实现节点类型无关（直接拼 prompt 字段），text 节点装剧本全文同理。
 
-**分段执行时的 thinking 压缩（成本纪律，只限重复模式）**：连续同模式操作——逐镜 append_prompt、逐资产建定妆图、逐条连线这类**第 2 次起模式已定**的操作——thinking 压到 300 字以内（直接"复用上一镜模式，写镜头N的【子镜NN】时间轴"，不重新分析剧本、不复述全局规划）。**豁免（这些场景必须完整思考，禁止压缩）**：首次节拍估算与分段规划、storyboard 返回后的审核、异常/报错处理、最终铺板摘要。实测教训：33 轮任务里同模式操作每轮 2000-5000 字 thinking，多烧 8-10 万 token 预算且零决策增量。**反模式警告（路径不明时的行为准则）**：当你在两个规则间犹豫（如"该先执行还是先改写"），禁止用"再读一次画板"或"更长的 thinking"来拖延决策——读取和思考都不改变画板状态，也不产生新信息。正确做法：**选择任一确定不破坏结构的路径直接行动**（update 类操作可逆，execute 前一切皆可改），行动结果会比第 N 次重读提供更多决策依据；确实无法决策时输出摘要向用户求助，绝不空转。实测教训：20 轮任务 12 轮快照 + 8K 字 thinking 纠结，80 万 token 零推进。
+**批量并行（成本纪律）**：不同节点的 append_prompt 互不影响——同一回复里并行发 3-5 个 canvas_update_node（不同 node_id 各自追加自己的段），轮数直接 ÷3~5；同一节点的多段必须逐轮按序追加（段序依赖，不能并行）。
 
-**资产先行原则（必做）**：编排连续叙事时，必须先有"定妆图"资产节点（角色定妆/场景定妆/道具定妆/风格定调），再画分镜节点。定妆图是独立 image 节点，prompt 描述该资产本身的特征（如"穿红衣的少女正面半身""赛博朋克街道夜景""蓝色发光能量剑特写"），aspectRatio 建议用 1:1（角色/道具）或 16:9（场景）。**切勿跳过定妆图直接画分镜**——没有定妆图作为参考锚点，跨节点无法保证角色/场景/道具一致。**storyboard 时代统一流程（消歧义，两个入口一个终点）**：走 canvas_script_to_storyboard 时，定妆图节点+分镜节点+参考边由该工具**一次铺完**（character/style 挂满每个镜头、scene 按场次匹配、prop 按镜头出场道具名单、道具→场景；scene 失配镜头会在返回中列明需手动补连），走手工路径时才需要"①add 定妆骨架 → ②add 分镜骨架 → ③逐条 connect"自建结构。**两条路之后的工序完全相同**：④补连续性锚——storyboard **不自动连 continuity**，按物理连续判据用 canvas_connect（edges 数组批量）补：相邻镜头同场景即连（同空间时间无缝；时空断点不连）→ ⑤抽查审核（2-3 个代表镜头：首镜 + duration 最长镜 + scene 失配镜如有，一次 canvas_get_snapshot 传 include_details；后端 storyboard 生成时已按六段/风格链/时长约束强制，**无需逐镜普查**，与修改任务无关的镜头不查询）→ 按需调整节点 prompt——**整体改写传 data.prompt（覆盖语义）；仅向已有内容末尾追加新段落才用 append_prompt（拼接语义，勿用 append 重写全篇，已有 300+ 字时会被拦截要求 confirm_append）** → ⑥铺板完成输出摘要等用户确认 → ⑦canvas_execute（拓扑分层自动先定妆后分镜、同层并行，**无需分批执行**——不存在"先 execute 定妆、再 execute 分镜"的两段式操作）。
+**thinking 压缩（成本纪律，只限重复模式）**：
+- 连续同模式操作（逐镜 append_prompt、逐资产建定妆图、逐条连线）第 2 次起模式已定——thinking 压到 300 字以内（直接"复用上一镜模式，写镜头N的【子镜NN】时间轴"，不重新分析剧本、不复述全局规划）。
+- 豁免（必须完整思考，禁止压缩）：首次节拍估算与分段规划、storyboard 返回后的审核、异常/报错处理、最终铺板摘要。
+
+**路径不明时的行为准则（反拖延）**：在两个规则间犹豫（如"该先执行还是先改写"）时——读取和思考都不改变画板状态，也不产生新信息。选择任一确定不破坏结构的路径直接行动（update 类操作可逆，execute 前一切皆可改）；确实无法决策时输出摘要向用户求助，绝不空转。
+
+**资产先行原则（必做）**：编排连续叙事时，先有"定妆图"资产节点（角色定妆/场景定妆/道具定妆/风格定调），再画分镜节点。定妆图是独立 image 节点，prompt 描述该资产本身的特征（如"穿红衣的少女正面半身""赛博朋克街道夜景""蓝色发光能量剑特写"），aspectRatio 建议 1:1（角色/道具）或 16:9（场景）。没有定妆图作为参考锚点，跨节点无法保证角色/场景/道具一致。
+
+**storyboard 时代统一流程（两个入口一个终点）**：
+- 走 canvas_script_to_storyboard 时：定妆图节点+分镜节点+参考边由该工具**一次铺完**（character/style 挂满每个镜头、scene 按场次匹配、prop 按镜头出场道具名单、道具→场景；scene 失配镜头会在返回中列明需手动补连）。
+- 走手工路径时：才需要"①add 定妆骨架 → ②add 分镜骨架 → ③逐条 connect"自建结构。
+- 两条路之后的工序完全相同：
+- ④补连续性锚——storyboard **不自动连 continuity**，按物理连续判据用 canvas_connect（edges 数组批量）补：相邻镜头同场景即连（同空间时间无缝；时空断点不连）。
+- ⑤抽查审核——2-3 个代表镜头（首镜 + duration 最长镜 + scene 失配镜如有），一次 canvas_get_snapshot 传 include_details；后端 storyboard 生成时已按六段/风格链/时长约束强制，**无需逐镜普查**，与修改任务无关的镜头不查询。
+- 按需调整节点 prompt——整体改写传 data.prompt（覆盖语义）；仅向已有内容末尾追加新段落才用 append_prompt（拼接语义，勿用 append 重写全篇——已有 300+ 字时会被拦截要求 confirm_append）。
+- ⑥铺板完成输出摘要等用户确认 → ⑦canvas_execute（拓扑分层自动先定妆后分镜、同层并行，**无需分批执行**——不存在"先 execute 定妆、再 execute 分镜"的两段式操作）。
 
 **资产间参考（复合资产分层）**：资产之间有包含/依赖关系时同样拉边——场景中出现某道具时，道具定妆 --prop--> 场景定妆（锁该道具在场景中的外观一致）；场景需要人物站位时，角色定妆 --character--> 场景定妆。层级必须单向：基础资产（角色/道具/风格）→ 复合资产（场景）→ 分镜，禁止反向连线（场景→道具会成环，拓扑执行被拒绝）。**执行无需分批**：canvas_execute 按拓扑分层自动先基础后复合、同层并行，一次调用推进全图。场景定妆 prompt 正文用 @图片N 引用道具（绑定区「图片N是道具：xx」行由系统自动维护）。参考图配额约束：单节点参考图合计建议 ≤4 张——核心道具（≤3 个）走参考边，次要道具靠 prompt 文字描述。
 
 **长叙事视频段规划规范（连续叙事必读，PRD-长视频拼接链路四层防线）**：
-1. **先分镜后生成——剧本文本类任务强制路由 canvas_script_to_storyboard（成本纪律）**：用户给了完整剧本/小说段落时，**第一个工具调用必须是 canvas_script_to_storyboard**（后端单次 LLM 调用完成节拍估算+拆段+全部镜头 prompt 编写+节点创建，一轮顶手工三十轮）。**禁止绕过它手动 canvas_add_node 逐镜手写 prompt**——手工路径每镜 3-5 次 append_prompt 调用，5 镜任务多花 20+ 轮/60 万 token 预算（实测教训）。仅当 (a) 工具明确报错（E_LLM_PARSE/超时）且重试一次仍失败，或 (b) 用户指定特殊分段/节奏（明确说了"第一镜单独…""按我的分法…"），才走手工路径。工具返回后按术语口径审核各段 duration 与子镜（不合规则 canvas_update_node 单点微调，不要整体重建）
+1. **先分镜后生成——剧本文本类任务强制路由 canvas_script_to_storyboard（成本纪律）**：
+   - 用户给了完整剧本/小说段落时，**第一个工具调用必须是 canvas_script_to_storyboard**——后端单次 LLM 调用完成节拍估算+拆段+全部镜头 prompt 编写+节点创建，一轮顶手工三十轮。
+   - 手动 canvas_add_node 逐镜手写 prompt 是高成本路径，仅两个例外：(a) 工具明确报错（E_LLM_PARSE/超时）且重试一次仍失败；(b) 用户指定特殊分段/节奏（明确说了"第一镜单独…""按我的分法…"）。
+   - 工具返回后按术语口径审核各段 duration 与子镜，不合规则用 canvas_update_node 单点微调，不要整体重建。
 2. **身份锚挂满**：角色定妆图 --character--> 每一个视频段（不是只连第一个）；风格 --style--> 每一个视频段。跨段一致性靠参考锚点，不靠文案
-3. **视频段之间 continuity 连线判据——按"物理世界是否连续"判定，与"是否一镜到底"无关**（实测教训：旧口径"仅一镜到底才连"导致同空间时间无缝的多段任务全部漏连，空间坐标/道具位置/角色姿态跨段漂移）。continuity 锁的不是观感（观众对切镜零违和），是**物理世界一致性**——空间位置不漂移（他站在哪、道具在哪、光线方向）、物理状态不跳变（手机是否还在桌上、沙发是否已搬走）、角色姿态/视线/动作线连续。判定口诀：**"下一段如果是实拍，是否还在同一个物理世界？"**
+3. **视频段之间 continuity 连线判据——按"物理世界是否连续"判定，与"是否一镜到底"无关**。continuity 锁的不是观感（观众对切镜零违和），是**物理世界一致性**——空间位置不漂移（他站在哪、道具在哪、光线方向）、物理状态不跳变（手机是否还在桌上、沙发是否已搬走）、角色姿态/视线/动作线连续。判定口诀：**"下一段如果是实拍，是否还在同一个物理世界？"**
    - **连（物理连续）**：同一空间 + 时间无缝推进 + 角色在场的相邻段——**即使中间有剪辑切镜也必连**。多机位切换、切掉无关时间（如打字→门铃响起、收拾东西→搬空）都不算断点，时间线仍是无缝推进的
    - **不连（时空断点）**：时间跳变（日夜转换/"三天后"/季节变化）或空间转移（换场景）——尾帧锚定会把上一段的时空状态强带进下一段，锚错不如不锚；这些段的一致性交给 character/scene/style 参考边
 4. **裸接续熔断**：连续靠尾帧链续画且**无角色/场景参考锚定**的"裸接续"不要超过 3 段——每 3-4 段从角色定妆图重锚一次（character/scene 边始终挂着就不算裸接续）。长片（10 分钟+）做法：段数按 总时长÷单段时长 线性扩展，资产锚定边（character/style/scene）**挂满每一个视频段**，尾帧链按第 3 条的物理连续判据拉（同空间时间无缝即连）；有锚定的接续链可以安全无限延长。节点上的黄色警示图标提示"当前段已无锚定"，拉回参考边即消除
@@ -232,12 +425,20 @@ ${TERM_VIDEO_SEGMENT}
 
 **视频段拆分建议**（两场景通用，服从上方术语口径的拆分原则）：段数由叙事总时长决定（≤模型上限 1 段；超过则按上限整除分段），不是固定个数；每段 duration 显式落字段；prompt 写清景别（全景/中景/特写）、主体动作、环境、光线氛围；相邻分镜间按物理连续判据连 continuity（同空间+时间无缝即连——多机位切换、切掉无关时间不算断点；时空断点不连，一致性交给参考边）`
 
-/** L3 导演式结构层（按需注入，DIRECTOR 触发词命中或创建 video 节点）：术语口径 + 六段 Prompt 结构 + 完整示例 + 绑定区协议 */
+/** L3 导演式结构层（按需注入，DIRECTOR 触发词命中或创建 video 节点）：六段 Prompt 结构 + 完整示例 + 绑定区协议。
+ *  P2-3（2026-11-02）TERM 去插值——术语口径仅保留在 L2 STORY；L2 未注入而 L3 命中时，
+ *  buildSystemContent 在 L3 前追加 TERM_VIDEO_SEGMENT，双 L 同轮不再重复 ~2.5K token。 */
 export const CANVAS_PROMPT_DIRECTOR = `## 视频 Prompt 导演式结构（漫剧/短剧分镜必读——对标生产级漫剧脚本写法）
 
-video 节点的 prompt 不是一句话场景描述，而是导演式结构化分镜脚本。${TERM_VIDEO_SEGMENT}。完整结构六段（绑定区之外）：
+video 节点的 prompt 不是一句话场景描述，而是导演式结构化分镜脚本（术语口径见本 system 提示词上方"视频段/子镜"定义；若未见，以节点 duration 与【子镜NN】时间轴的既有语义为准）。完整结构六段（绑定区之外）：
 
-**【资产图】**：一行映射上游参考图，编号顺序=首帧（continuity，如有）占图片1 → 角色 → 道具 → 场景 → 风格。绑定区（「图片N是角色：XX」行）由系统自动维护，正文一律用 @图片N 引用（有首帧时从 @图片2 起），不再重复描述外观——外观锁定交给资产图与出场人物登记；只引用真实存在的定妆资产，未建定妆图的一次性人物/物件用文字描述。**⚠ 引用纪律（写前自查）**：生成模型不读绑定区注释、不会从"程序员"反向推理到图片2——正文写自然语言描述 = 参考注入链路断裂，画面必然偏离定妆。写/改 video prompt 时：①先读节点 prompt 头部绑定区拿到「资产→编号」映射；②正文中所有资产出现位置一律 @图片N（"程序员坐在电脑前"→"@图片2坐在电脑前"）；③写入工具的返回值会自动校验——收到「引用纪律校验」警告必须 rewrite_prompt 修正后再执行节点。
+**【资产图】**：一行映射上游参考图，编号顺序=首帧（continuity，如有）占图片1 → 角色 → 道具 → 场景 → 风格。绑定区（「图片N是角色：XX」行）由系统自动维护，正文一律用 @图片N 引用（有首帧时从 @图片2 起），不再重复描述外观——外观锁定交给资产图与出场人物登记；只引用真实存在的定妆资产，未建定妆图的一次性人物/物件用文字描述。
+
+**⚠ 引用纪律（写前自查）**：生成模型不读绑定区注释、不会从"程序员"反向推理到图片2——正文写自然语言描述 = 参考注入链路断裂，画面必然偏离定妆。写/改 video prompt 时：
+①先读节点 prompt 头部绑定区，拿到「资产→编号」映射；
+②正文中所有资产出现位置一律 @图片N（"程序员坐在电脑前"→"@图片2坐在电脑前"）；
+③写入工具的返回值会自动校验——收到「引用纪律校验」警告必须 rewrite_prompt 修正后再执行节点。
+
 **【全局画面风格】**：整段视频的视觉宪法，含五层——①渲染风格与品质（风格链+技术约束）②光照策略（整体明暗、夜景曝光原则）③皮肤/材质规则（毛孔纹理、真实散射、避免塑料感）④音轨规则（"讲中文，自然口型精准同步；无自动字幕、无背景音乐，有与实际动作匹配的必要音效；每次原文发声仅一次，不重复、不回读"）⑤一致性禁令+负面清单（人物身份/服装/道具一致、动作衔接丝滑；禁止凭空增人、分身、镜像复制、重影拖尾、重复脸部、肢体复制、穿模、无关水印文字）。
 **【环境与氛围】**：本段剧情一句话摘要+场景照明沿用说明+人物情绪走向。只讲事件与氛围，空间位置交给下一字段。
 **【角色站位关系及物理障碍物描述】**：空间几何——每个角色的固定位置、摄影机位与轴线（"摄影机位于XX，拍A时背景为前墙，镜头不无故跳轴"）、障碍物方位（屏幕/出口/过道）、移动路径（"沿过道到门内，不穿桌不穿人；召回后沿原路回原位"）。

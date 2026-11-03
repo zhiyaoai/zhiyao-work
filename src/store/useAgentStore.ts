@@ -203,6 +203,74 @@ export const TOOL_GROUPS = [
   { key: 'agents', label: '智能体与记忆', desc: '子 agent 委派/记忆读写', tools: [...AGENTS_TOOLS] },
 ] as const
 
+/**
+ * 工具元信息（2026-10-30 从 AgentDock 移入 store 与 TOOL_GROUPS 同居）：
+ * 工具名 → { label 中文名, desc 悬停气泡解释 }。
+ * 扩展性约定（新增工具三步）：① handlers 目录加工具常量并注册进对应 *_TOOLS
+ * ② TOOL_GROUPS 自动跟随 ③ 这里加一行 meta。缺 meta 时 UI 显示英文原名 +
+ * 「暂无说明」气泡——不会崩，保证渐进迁移安全。
+ */
+export const TOOL_META: Record<string, { label: string; desc: string }> = {
+  // 文件操作
+  create_file: { label: '创建文件', desc: '在项目里新建一个文件并写入内容' },
+  edit_file: { label: '编辑文件', desc: '按搜索替换或整段方式修改已有文件' },
+  read_file: { label: '读取文件', desc: '读取文件内容（可按行段局部读取）' },
+  diff_files: { label: '文件对比', desc: '对比两个文件或同文件两个版本的差异' },
+  delete_file: { label: '删除文件', desc: '删除文件（本会话创建的免审批，其余需确认）' },
+  list_directory: { label: '列出目录', desc: '查看某个文件夹里有什么文件' },
+  search_codebase: { label: '代码库搜索', desc: '按内容关键词在整个项目里搜索' },
+  search_files: { label: '文件名搜索', desc: '按文件名快速查找文件位置' },
+  research: { label: '探索隔离', desc: '子代理独立上下文做调研，不占用主对话窗口' },
+  // 终端与调试
+  run_command: { label: '执行命令', desc: '在终端里执行命令（构建/安装/运行脚本）' },
+  terminal_run: { label: 'AI 终端节点', desc: '在画板上打开一个终端节点执行命令' },
+  read_terminal: { label: '读取终端', desc: '读取终端节点的历史输出' },
+  get_errors: { label: '获取错误', desc: '收集终端输出里的报错信息' },
+  git_changes: { label: 'Git 变更', desc: '查看本地版本快照的增删改状态' },
+  run_tests: { label: '运行测试', desc: '自动识别测试框架并运行，返回红绿结果' },
+  // 浏览器
+  browser_navigate: { label: '打开网页', desc: '让内置浏览器访问指定网址' },
+  browser_snapshot: { label: '页面快照', desc: '获取当前页面的可交互元素结构' },
+  browser_click: { label: '点击元素', desc: '点击页面上的按钮/链接等元素' },
+  browser_type: { label: '输入文本', desc: '在输入框里填写文字' },
+  browser_scroll: { label: '滚动页面', desc: '上下滚动页面查看更多内容' },
+  browser_wait: { label: '等待', desc: '等待页面加载或指定时间后再继续' },
+  read_browser: { label: '读取页面', desc: '读取页面可见文本内容' },
+  browser_press: { label: '键盘按键', desc: '模拟键盘按键（回车/Tab 等）' },
+  browser_back: { label: '后退', desc: '回到上一页' },
+  browser_forward: { label: '前进', desc: '前往下一页' },
+  browser_upload: { label: '上传文件', desc: '往网页上传本地文件' },
+  // 规划与交互
+  todo_write: { label: '待办列表', desc: '维护任务拆解清单并展示进度' },
+  ask_user: { label: '向用户提问', desc: '遇到歧义时弹选择卡向用户确认' },
+  query_logs: { label: '查询日志', desc: '查询系统运行日志' },
+  // 文档与办公
+  web_search: { label: '联网搜索', desc: '联网检索公开资料' },
+  parse_document: { label: '文档解析', desc: '读取 PDF/Word 等文档内容' },
+  generate_chart: { label: '生成图表', desc: '按数据生成可视化图表' },
+  create_ppt: { label: '生成 PPT', desc: '创建 PowerPoint 演示文稿' },
+  create_docx: { label: '生成 Word', desc: '创建 Word 文档' },
+  create_excel: { label: '生成 Excel', desc: '创建 Excel 表格' },
+  create_mindmap: { label: '生成思维导图', desc: '创建可编辑的思维导图' },
+  edit_document: { label: '编辑文档', desc: '按指令修改已有文档内容' },
+  convert_document: { label: '文档转换', desc: '转换文档格式（如 docx→pdf）' },
+  // 工作流画板
+  canvas_get_snapshot: { label: '画布快照', desc: '获取画板上全部节点的结构快照' },
+  canvas_add_node: { label: '添加节点', desc: '在画板上添加一个节点' },
+  canvas_add_nodes: { label: '批量添加节点', desc: '一次添加多个节点（如分镜序列）' },
+  canvas_update_node: { label: '更新节点', desc: '修改画板节点的标题/内容/位置' },
+  canvas_batch_update: { label: '批量更新节点', desc: '一次修改多个画板节点的属性' },
+  canvas_auto_layout: { label: '自动布局', desc: '自动整理画板节点位置，连线不交叉更整齐' },
+  canvas_delete_node: { label: '删除节点', desc: '删除画板上的节点' },
+  canvas_connect: { label: '连接节点', desc: '用线连接两个画板节点' },
+  canvas_execute: { label: '执行画布', desc: '按连线顺序执行画板工作流' },
+  canvas_apply_template: { label: '应用模板', desc: '把模板内容应用到画板节点' },
+  canvas_script_to_storyboard: { label: '剧本分镜', desc: '把剧本文本拆解成分镜节点序列' },
+  // 智能体与记忆
+  call_agent: { label: '调用子 Agent', desc: '委派专职子代理并行处理子任务' },
+  memory: { label: '用户记忆', desc: '读写长期记忆条目（偏好/事实）' },
+}
+
 /** Agent 条目（对齐后端 AgentOut 的 snake_case 原样返回） */
 export interface AgentItem {
   id: number
@@ -212,6 +280,8 @@ export interface AgentItem {
   description: string | null
   system_prompt: string
   enabled_tools: string[] | null
+  /** 允许的 MCP 服务器名列表（对齐后端 Agent.allowed_mcp；null/未设 = 继承全部，[] = 全禁） */
+  allowed_mcp?: string[] | null
   model_id: number | null
   mode: string
   icon: string | null
@@ -245,6 +315,8 @@ export interface AgentDraft {
   description: string
   system_prompt: string
   enabled_tools: string[] | null
+  /** MCP 服务器白名单（对齐后端 allowed_mcp；null/未设 = 继承全部，[] = 全禁） */
+  allowed_mcp?: string[] | null
   model_id: number | null
   mode: string
   icon: string
@@ -293,6 +365,7 @@ function draftToPayload(draft: AgentDraft) {
     description: draft.description,
     system_prompt: draft.system_prompt,
     enabled_tools: draft.enabled_tools,
+    allowed_mcp: draft.allowed_mcp,
     model_id: draft.model_id,
     mode: draft.mode,
     icon: draft.icon,

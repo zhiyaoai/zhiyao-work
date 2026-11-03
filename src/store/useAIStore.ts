@@ -2,11 +2,12 @@ import { create } from 'zustand'
 import { persist, createJSONStorage } from 'zustand/middleware'
 import type { ChatMessage, ChatMode, ChatPhase, PlanItem, ApprovalMode, ToolStep, AppMode, ChatRole, ServerMessage, FileNode } from '@/types'
 import { useSettingsStore } from './useSettingsStore'
-import { SYSTEM_PROMPT, estimateTokens } from '@/lib/llm'
+import { buildSystemPrompt, estimateTokens } from '@/lib/llm'
 import { resetIndex, indexFile } from '@/lib/codeIndex'
 import { debugLog } from '@/lib/tools'
+import { loadLocalMcpSchemas } from '@/lib/mcpLocal'
 
-import { OFFICE_PROMPT, CODE_PROMPT, CANVAS_PROMPT_BASE, CANVAS_PROMPT_STORY, CANVAS_PROMPT_DIRECTOR, CANVAS_STORY_TRIGGERS, CANVAS_DIRECTOR_TRIGGERS, PLAN_PHASE_PROMPT, TODO_RULES_PROMPT } from '@/lib/prompts'
+import { OFFICE_PROMPT, CODE_PROMPT, CANVAS_PROMPT_GATE, CANVAS_PROMPT_BASE, CANVAS_PROMPT_STORY, CANVAS_PROMPT_DIRECTOR, CANVAS_STORY_TRIGGERS, CANVAS_DIRECTOR_TRIGGERS, PLAN_PHASE_PROMPT, TODO_RULES_PROMPT, TERM_VIDEO_SEGMENT, resolveLayerActivation, LAYER_TRIGGER_SCAN_LIMIT, STORY_ACTIVE_WINDOW, DIRECTOR_ACTIVE_WINDOW } from '@/lib/prompts'
 // P8：Agent 白名单联动注入判定用（OFFICE_TOOLS=办公组工具名；代码侧=文件组+终端组）
 import { OFFICE_TOOLS } from '@/lib/tools/handlers/office'
 import { TERMINAL_TOOLS } from '@/lib/tools/handlers/terminal'
@@ -24,6 +25,33 @@ const CODE_SIDE_TOOLS: readonly string[] = [
 import { useAppStore } from './useAppStore'
 import { useBoardStore, kindForFile } from './useBoardStore'
 import { useDialogStore } from './useDialogStore'
+// P2-1：区间合并纯函数群搬移至 lib/context/intervals.ts（机械搬移，行为零变更）
+import {
+  mergeSegmentInto,
+  segmentsCoverAll,
+  segmentsToContent,
+  sliceFromSegments,
+  type FileSegment,
+} from '@/lib/context/intervals'
+// P2-1：压缩纯函数群搬移至 lib/context/compression.ts（getState() 读取改为
+// 显式参数注入——会话环境经 compressionEnv 在 send 主循环集中构造，行为零变更）
+import {
+  estimateMessageTokens,
+  ageToolResults,
+  buildLLMMessages,
+  summarizeDroppedMessages,
+  scheduleToolResultSummary,
+  parsePlan,
+  type LLMMessage,
+} from '@/lib/context/compression'
+// 兼容旧 import 路径（useAIStore 再导出，消费方不动）
+export { mergeSegmentInto, segmentsCoverAll, segmentsToContent, sliceFromSegments }
+export type { FileSegment }
+export { estimateMessageTokens, ageToolResults, buildLLMMessages, parsePlan, dropOrphanToolResults, mergeConsecutiveMessages, compressMessage } from '@/lib/context/compression'
+export type { LLMMessage } from '@/lib/context/compression'
+// P2-1：签名熔断状态机（原 send 闭包散落计数器抽离，行为零变更）
+import { createLoopGuard, LoopGuardBreak } from '@/lib/agent/loopGuard'
+export { createLoopGuard, MAX_SAME_CALLS, MAX_SAME_ANY_CALLS } from '@/lib/agent/loopGuard'
 import { streamArtifactContent } from '@/lib/artifactStream'
 import { artifactPreviewText } from '@/lib/artifactPreview'
 import { toolTraceEvent, toolTraceGuard, queryRingBuffer } from '@/lib/toolTrace'
@@ -39,12 +67,16 @@ import { useAgentStore, expandTemplateTags } from './useAgentStore'
 import { useFlowGraphStore } from './useFlowGraphStore'
 import { useCommandOutputStore } from './useCommandOutputStore'
 import { API_BASE_URL } from '@/config/app'
+// P1 直连（2026-11-02）：自定义模型 BYOK 主进程直连——事件流封装/注入素材拉取/历史上报
 import {
-  parseToolCalls,
+  directStreamChat,
+  fetchPlatformChatContext,
+  reportDirectTurn,
+  isDesktop,
+} from '@/lib/llmDirect'
+import {
   executeOne,
-  formatToolResults,
   formatToolResultsForFC,
-  stripToolCalls,
   parseThinking,
   getToolsSchema,
   parseStructuredToolCalls,
@@ -54,6 +86,9 @@ import {
   type ToolResult,
   type StructuredToolCall,
 } from '@/lib/tools'
+// P3 上下文管理（PRD §11）：块结构化类型 + 消耗归因
+import type { ContextBlock, VolatileContextResult, TokenUsageBreakdown } from '@/lib/context/blocks'
+import { EMPTY_USAGE_BREAKDOWN } from '@/lib/context/blocks'
 
 interface Conversation {
   id: number
@@ -78,9 +113,6 @@ interface RunningCommand {
   endedAt?: number
 }
 
-/** 已读行区间（方案 A 区间合并缓存）：[start, end) 0-based 半开区间，lines 与区间等长 */
-export type FileSegment = { start: number; end: number; lines: string[] }
-
 /** 上下文文件缓存条目（对标 Trae context 字段的文件条目）
  *  content：完整缓存时为全文；partial 时为最近一次读到的切片（向后兼容旧消费方）。
  *  segments（方案 A）：行段读增量合并的真相源——治大文件分段读乒乓死循环：
@@ -99,62 +131,6 @@ export type ContextFileEntry = {
   segments?: FileSegment[]
   /** 文件总行数（行段真读时确定；segments 并集覆盖 [0, totalLines) 判定升级） */
   totalLines?: number
-}
-
-/** 把新区间合并进有序不相交区间集合（相交/无缝相邻即合并；返回新数组，不修改入参） */
-function mergeSegmentInto(segments: FileSegment[], seg: FileSegment): FileSegment[] {
-  const merged = [...segments, seg].sort((a, b) => a.start - b.start)
-  const out: FileSegment[] = []
-  for (const s of merged) {
-    const last = out[out.length - 1]
-    if (last && s.start <= last.end) {
-      const newEnd = Math.max(last.end, s.end)
-      const extra = s.end <= last.end
-        ? []
-        : (s.start <= last.end ? s.lines.slice(last.end - s.start) : s.lines)
-      out[out.length - 1] = { start: last.start, end: newEnd, lines: last.lines.concat(extra) }
-    } else {
-      out.push(s)
-    }
-  }
-  return out
-}
-
-/** 判定区间并集是否无缝覆盖 [0, totalLines)（首段起点 0、无洞、末端达 totalLines） */
-function segmentsCoverAll(segments: FileSegment[], totalLines: number): boolean {
-  let covered = 0
-  for (const s of segments) {
-    if (s.start > covered) return false
-    covered = Math.max(covered, s.end)
-    if (covered >= totalLines) return true
-  }
-  return covered >= totalLines
-}
-
-/** 区间并集按序拼接为文本（行间 \n；并集覆盖全文件时与原文件内容语义一致） */
-function segmentsToContent(segments: FileSegment[]): string {
-  let out = ''
-  for (const s of segments) {
-    if (out.length > 0) out += '\n'
-    out += s.lines.join('\n')
-  }
-  return out
-}
-
-/** 从区间集合切片 [start, end)：区间完全覆盖则返回行数组，存在空洞返回 null（调用方落真读） */
-export function sliceFromSegments(segments: FileSegment[], start: number, end: number): string[] | null {
-  if (end <= start) return []
-  let out: string[] = []
-  let pos = start
-  for (const s of segments) {
-    if (pos >= end) break
-    if (s.end <= pos) continue
-    if (s.start > pos) return null
-    const takeEnd = Math.min(s.end, end)
-    out = out.concat(s.lines.slice(pos - s.start, takeEnd - s.start))
-    pos = takeEnd
-  }
-  return pos >= end ? out : null
 }
 
 /** 任务会话快照（多任务并行，对标 Trae SOLO 任务面板）：任务切走时的独立状态槽 */
@@ -267,6 +243,12 @@ interface AIState {
   /** 对话历史 */
   conversations: Conversation[]
   currentConversationId: number | null
+  /**
+   * P0-3 尾部优先加载：更早历史补拉游标（before_id 分页）。
+   * null = 无更早消息（或未加载会话）；beforeId = 当前已加载最早一条的
+   * 后端 id，loadOlderMessages 拉取 id < beforeId 的下一页。
+   */
+  olderMessagesCursor: { convId: number; beforeId: number | null; hasMore: boolean } | null
 
   /** 对话阶段状态机（对标 Trae，direction B 重构）
    * 替代旧版「插入执行指令消息」的 control 流程
@@ -309,15 +291,10 @@ interface AIState {
   bumpFullReadCount: (path: string) => number
   /** 查询路径是否钉住（工作集成员：ageToolResults 对其跳过老化删除） */
   isPathPinned: (path: string) => boolean
+  /** P3 面板钉住切换：手动加入/移出工作集（已钉住则取消） */
+  pinContextFile: (path: string) => void
   /** 查询同文件重复全量读计数（未读过返回 0） */
   getFullReadCount: (path: string) => number
-  /** 区间级重复真读计数自增（方案 B 兜底：同一 (path, start, end) 第2次真读给引导、第3次硬中断）；
-   *  按 conversationId 隔离，会话切换自动重置 */
-  bumpRangeReadCount: (path: string, startLine: number, endLine: number) => number
-  /** 重置某文件的全部区间级重复读计数（edit/外部修改/stale 复活后调用——重读是合理新需求） */
-  resetRangeReadCount: (path: string) => void
-  /** 硬中断信号：read_file 第4次全量读同一大文件时置 true，主循环检测后 break 并复位 */
-  forceBreakLoop: boolean
   /** 同路径 list_directory 重复调用计数自增；按 conversationId 隔离，会话切换自动重置 */
   bumpListDirCount: (path: string) => number
   /** 查询同路径 list_directory 重复调用计数（未调用过返回 0） */
@@ -335,6 +312,19 @@ interface AIState {
   /** 登记已查详情的画板节点（canvas_get_snapshot include_details 命中后调用） */
   markCanvasNodesRead: (nodes: Array<{ id: string; title: string; promptChars: number }>) => void
 
+  // ============ P3 上下文管理（2026-11-02，PRD §11） ============
+  /** 最近一轮 buildVolatileContext 的块清单（注入清单面板数据源；
+   *  每轮请求组装时刷新，非流式期间展示上一轮快照） */
+  contextBlocks: ContextBlock[]
+  /** 会话级上下文块排除集（面板"移除×"写入；removableKey 命中即跳过注入）。
+   *  新会话（resetContext / 新 send 换 convId）时清空 */
+  excludedContextKeys: string[]
+  /** 切换排除（面板移除×/恢复点击） */
+  toggleContextBlock: (key: string) => void
+  /** P3 消耗归因四分类（base/history/toolResults/summaries，PRD §11.3）：
+   *  主循环 token 累计点分类写入；设置页面板渲染 + usageAdvice 建议 */
+  usageBreakdown: TokenUsageBreakdown
+
   // ============ 多任务并行（对标 Trae SOLO 任务面板） ============
   /**
    * 任务会话列表。一个任务 = 一套独立对话状态快照（消息/计划/文档/上下文/阶段）。
@@ -348,6 +338,27 @@ interface AIState {
   streamingTasks: Record<string, boolean>
   /** 各任务独立的 AbortController */
   abortControllers: Record<string, AbortController | null>
+
+  // ============ 项目对话隔离（多项目并行 2026-10-30） ============
+  /**
+   * 各项目独立的对话现场槽（key = project.rootPath）。
+   * 切项目时归档当前对话 → 恢复目标项目对话，实现「本次对话」互不可见。
+   * 与 projectBuckets 同生命周期：切走存档、切回复现、关闭项目移除。
+   */
+  projectSessions: Record<string, {
+    messages: ChatMessage[]
+    currentConversationId: number | null
+    currentPlan: PlanItem[]
+    totalTokens: number
+    conversationContext: AIState['conversationContext']
+    aiCreatedFiles: Record<string, true>
+    canvasNodeReadIndex: AIState['canvasNodeReadIndex']
+    inputDraft: string
+  }>
+  /** 切换项目对话现场（openProject 调用）：归档旧项目对话，恢复目标项目对话（无则全新） */
+  switchProjectSession: (fromRoot: string | null, toRoot: string) => void
+  /** 移除项目对话槽（closeProject 调用） */
+  dropProjectSession: (rootPath: string) => void
 
   /** 新建任务：当前会话存入槽位（不丢失），顶层清空为全新任务 */
   newTask: () => Promise<void>
@@ -368,12 +379,17 @@ interface AIState {
   clearMessages: () => void
   stop: () => void
 
-  send: (content: string, references?: string[], options?: { agentId?: number; images?: string[]; /** P3B：隔离执行——任务在独立 git worktree 中跑，主工作区零改动 */ isolate?: boolean }) => Promise<void>
+  send: (content: string, references?: string[], options?: { agentId?: number; images?: string[]; branchParentMessageId?: number | null }) => Promise<void>
   updateMessage: (id: string, patch: Partial<ChatMessage>) => void
   /** 重试指定 AI 回复：删除该消息及其后所有消息，用原 user 消息重新触发 send */
   regenerateMessage: (messageId: string) => void
   /** 编辑用户消息：替换为新内容，删除该消息及其后所有 AI 回复，重新触发 send */
   editUserMessage: (messageId: string, newContent: string) => void
+  /**
+   * P1-4 消息树：切换分支（‹k/n› 切换器）。调后端 switch-branch 更新
+   * active_leaf_id 后按新链重新拉取会话详情（本地重建沿链消息列表）。
+   */
+  switchBranch: (leafMessageId: number) => Promise<void>
   /** P3-C1：继续生成被中断的 AI 回复（用 continue 指令续写） */
   continueGeneration: (messageId: string) => void
   /** 更新计划步骤状态 */
@@ -387,6 +403,11 @@ interface AIState {
   /** 对话历史管理 */
   loadConversations: () => Promise<void>
   loadConversation: (id: number) => Promise<void>
+  /**
+   * P0-3 尾部优先加载：向上滚动补拉更早历史（before_id 游标分页）。
+   * 游标状态 olderMessagesCursor 为 null 时无更早消息（入口隐藏）。
+   */
+  loadOlderMessages: () => Promise<void>
   /** 仅拉取某会话消息列表做预览（2026-10 UI 项 1 弹窗右栏）：不切换当前会话、
    *  不写入 store 状态——纯读操作，只取用户消息，供对话历史弹窗展示定位列表 */
   fetchConversationPreview: (id: number) => Promise<Array<{ id: string; role: 'user'; content: string }>>
@@ -400,145 +421,43 @@ function genId(): string {
   return `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 }
 
-/**
- * P7 修复：从本地消息 id 解析后端消息 id（loadConversation 生成 `server-${id}`）。
- * 非服务端消息（本轮会话新建）返回 null——无对应 DB 记录无需截断。
- */
-function parseServerMsgId(id: string): number | null {
-  const m = /^server-(\d+)$/.exec(id)
-  return m ? Number(m[1]) : null
-}
+// P1-4 消息树（2026-11-01）：truncateServerMessages 与 parseServerMsgId 已删除——
+// regenerate/edit 改走分支锚点重发（parent_message_id），旧分支保留可切回，
+// 不再物理截断；local 消息 id 的 server- 前缀解析已内联至使用处（loadConversation
+// 等直接 replace('server-', '')）。
 
-/**
- * P7 修复：分支重发前截断后端对话消息。
- * regenerate/editUserMessage 把本地列表截断后，DB 里同位置旧消息不删——
- * 重开对话时新旧两代回答并排（消息分叉污染）。此处按截断点后首条
- * server 消息 id 调后端截断接口；截断点后无 server 消息（全是本轮新建）
- * 时无需处理。fire-and-forget：失败不阻断重发（下次 load 仍可能出现分叉，
- * 但比阻断用户操作损失小）。
- */
-function truncateServerMessages(
-  convId: number,
-  cutMsgs: { id: string }[],
-): void {
-  const firstServerId = cutMsgs
-    .map((m) => parseServerMsgId(m.id))
-    .find((sid) => sid !== null)
-  if (firstServerId == null) return
-  void apiFetch(
-    `/api/client/chat/conversations/${convId}/messages?after_message_id=${firstServerId}`,
-    { method: 'DELETE' },
-    15000,
-  ).catch((e) => {
-    console.warn('[P7] 后端消息截断失败（不阻断重发）:', e)
-  })
-}
-
-/** P2-10：上下文守卫集中态——原 17 个散落的模块级 let/const 缓存（读写散布各函数），
- *  收敛为单一定义点，用途/生命周期一目了然，可整体审计。行为逐位不变：
- *  集合/计数语义、重置时机、初始值与原变量完全一致。 */
-const contextGuard = {
-  /** 模块级缓存：避免每次 send 都重新读取 package.json
-   * 项目切换时（projectName 变化）自动失效
-   * hasPkgJson: false 表示该项目无 package.json（非 Node 项目），跳过后续读取 */
-  cachedPkgContext: null as { projectName: string; context: string; hasPkgJson: boolean } | null,
-
-  /** P12 项目记忆（2026-10，对标 Claude Code/Cursor 项目记忆）：
-   *  项目根 AGENTS.md 读取一次后全文缓存，每轮注入动态上下文。
-   *  项目切换（projectName 变化）或文件被编辑（markFileModified/updateFileInContext 联动置 null）时失效重读；
-   *  不存在 AGENTS.md → 空缓存（content='' 不注入），后续 send 零 I/O。 */
-  cachedAgentsMd: null as { projectName: string; content: string } | null,
-
-  /** 模块级缓存：文件树序列化 + 文件清单（引用相等失效）
-   * app.tree.children 引用不变时复用，避免每轮 ReAct 迭代重建。
-   * 文件树仅在用户增删文件时变化（Zustand 产生新引用），ReAct 循环内引用恒定 → 缓存命中率≈100% */
-  cachedTreeChildrenRef: undefined as FileNode[] | null | undefined,
-  cachedTreePart: '',
-  cachedFileListPart: '',
-  cachedFileListCondensed: '',
-
-  /** 模块级缓存：用户引用文件的符号概览（首轮读取后缓存，后续轮次复用避免重复 I/O）
-   *  对标 Trae # 引用：首轮注入内容时顺带提取符号并缓存；后续轮次降级为符号概览（Pillar B），
-   *  命中缓存则零 I/O。按 refsKey 失效：refs 集合变化或文件被编辑时重建。 */
-  cachedRefSymbols: null as {
-    refsKey: string
-    entries: { path: string; linePart: string | null; abs: string; symbols: string; lineCount: number; failed: boolean }[]
-  } | null,
-
-  /** 同文件重复全量读计数（按 conversationId 隔离，会话切换自动失效）
-   *  锚定"同一大文件被全量读"这一不可绕过的物理特征，分级拦截死亡螺旋：
-   *  第1次正常返回截断内容（给探索机会）；第2-3次不给内容只给精准续读引导
-   *  （软提示可忽略，但不给内容无法忽略——逼 AI 用 offset/limit 或 search）；
-   *  第4次仍退化 → 设 forceBreakLoop 由主循环硬中断。
-   *  对标 Trae：软兜底哲学的物理特征补强——字符级防线（thinking/content 判据）
-   *  会被"伪空转交替式退化"绕过，物理特征（同文件全量读次数）无法绕过。 */
-  fileFullReadCount: {} as Record<string, { count: number; convId: number | null }>,
-
-  /** 工作集钉住清单（PICHAY 式 page-fault pinning，2026-10 复盘三修复）：
-   *  AI 重复读取同一文件 = 缺页信号（被老化的内容仍是工作集成员）→ 钉住该文件的
-   *  read_file 历史结果，ageToolResults 跳过删除/截断（veryOld 摘要化也跳过）。
-   *  治"回灌→老化→再读"拉锯：与其每次都让 AI 重新 fault-in，不如承认它是热页。
-   *  LRU 上限 3 个（钉住本身有 token 代价，钉太多=没钉），按会话隔离自动失效。 */
-  pinnedWorkset: [] as Array<{ path: string; convId: number | null }>,
-
-  /** 事实注入分级计数（按 conversationId 隔离）
-   *  70万token回测发现：软兜底天花板——AI 会忽略前2次软注入的事实消息，继续退化。
-   *  分级策略：第1-2次软注入（给 AI 自纠机会），第3次硬中断（return true）。
-   *  对标 Trae：软兜底哲学的补强——软提示可忽略，物理中断不可忽略。 */
-  factInjectionCount: { count: 0, convId: null } as { count: number; convId: number | null },
-
-  /** 同路径 list_directory 重复调用计数（按 conversationId 隔离）
-   *  70万token回测发现：list_directory 被调 8+ 次，每次返回 33713 字符整树 ≈ 7.6万 token。
-   *  系统提示已写"禁止递归遍历整个目录树"但退化态 AI 忽略——物理特征补强：
-   *  第2次起不给树只给提示（不给内容无法忽略，逼 AI 用 read_file/search_codebase）。 */
-  listDirCount: {} as Record<string, { count: number; convId: number | null }>,
-
-  /** 区间级重复真读计数（方案 B 兜底，key = "path#start-end"，按 conversationId 隔离）
-   *  正常流程：行段真读一次即入 segments 缓存，重读同区间会命中去重回灌，不会到这里。
-   *  同区间第 2 次真读 = 缓存未生效信号（乒乓前兆）→ 引导不给内容；
-   *  第 3 次 = 引导也无效 → forceBreakLoop 硬中断。
-   *  edit/外部修改/stale 复活场景必须 resetRangeReadCount——修改后重读是合理新需求，不能误伤。 */
-  rangeReadCount: {} as Record<string, { count: number; convId: number | null }>,
-
-  /** MCP 工具 schema 缓存（TTL 见下方 MCP_CACHE_TTL）：send→callLLM 异步填充，
-   *  getMcpToolSchema / getMcpSchemasSnapshot 同步读（含过期缓存），refreshMcpSchemas 清空 */
-  mcpSchemasCache: null as McpToolSchema[] | null,
-  mcpCacheTs: 0,
-
-  /** loadConversations 去重标记：模式切换/删除等场景可能并发触发多次 loadConversations，
-   *  用此标记合并并发请求，避免请求风暴触发后端 429 限流 */
-  loadConvInFlight: false,
-
-  /** P1 分层提示词触发状态：
-   *  layeredTriggerText：本轮 send 累计的任务文本（用户消息 + 近期消息），用于
-   *    CANVAS_STORY_TRIGGERS / CANVAS_DIRECTOR_TRIGGERS 关键词匹配
-   *  videoNodeTouched：本 send 生命周期内是否创建过 video 画布节点（L3 兜底信号——
-   *    首轮用户没提"视频"但 AI 中途开始铺 video 分镜时，下一轮也注入导演式结构规范）
-   *  两者为 send 闭包可写的模块级暂存（send 开始时重置；多任务并行下各自 send 互相
-   *  覆盖的风险可接受——触发层是增益性提示词，多注入不影响正确性） */
-  layeredTriggerText: '',
-  videoNodeTouched: false,
-
-  /** P0 摘要缓存（buildLLMMessages 是同步纯函数，只能读模块状态）
-   *  coveredMsgCount：摘要已覆盖的 UI 消息数快照；新一轮丢弃增量时合并旧摘要滚动更新 */
-  compactSummaryCache: null as { convId: number | null; summary: string; coveredMsgCount: number; generatedAt: number } | null,
-
-  /** P1 工具结果 per-step 摘要（对标 OpenDev：>500 字符生成 2-3 行摘要）
-   *  时机：隔轮降级——本轮原文完整进上下文（当轮决策最重要），次轮起替换为摘要（与 ageToolResults 语义一致但更智能）。
-   *  保护名单（不摘要，保持精确性）：read_file（<L N> 行号前缀特征）、edit_file（<diff> 特征）。
-   *  失败静默降级原文。摘要异步后台生成，不阻塞主循环。 */
-  toolResultSummaries: new Map<string, string>(),
-}
+// P2-1（2026-11-01）：contextGuard 集中态迁移至 useContextGuardStore（zustand，
+// 字段与初始值逐位不变）；contextGuard 为代理旧用法的稳定对象句柄——属性读写
+// 实时转发 store state/set，useAIStore 内既有读写代码零改动（行为零变更）。
+// 消费方（useContextGuardStore.ts）与字段语义详见该文件注释。
+import { contextGuard } from './useContextGuardStore'
 
 /** 文件树噪音目录（不进树/不进清单）
  * 提为模块级常量：避免每次 buildContext 重建 Set */
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.next', '.nuxt', 'target', '.cache', '__pycache__', '.venv', 'venv', '.electron-data'])
 
-/** 构建项目上下文（异步：确保文件内容已加载）
- * 注入技术栈、脚本、入口文件等信息，减少 AI 探索性调用
- */
-async function buildContext(references?: string[], iteration: number = 0): Promise<string> {
+/** P0-1（2026-11-01）：buildContext 拆分为稳定/易变两部分——
+ *  buildStableContext()：跨轮不变内容（项目名/根路径/技术栈/AGENTS.md/文件树/
+ *    首轮文件清单），缓存固化在第二条 system，构成 prompt cache 稳定前缀
+ *  buildVolatileContext()：每轮变化内容（日期/活动文件/已读清单/引用符号/
+ *    画板索引/资产注册表），组装进消息流尾部（最后一条 user 消息前置块），
+ *    不再作为 system——旧方案每轮变化的第二条 system 会打断缓存前缀，
+ *    整段历史每轮全价重发（P0-1 的根因修复） */
+
+/** 构建稳定项目上下文（缓存：key = projectName + 树引用，失效自动重建） */
+async function buildStableContext(): Promise<string> {
   const app = useAppStore.getState()
+  const treeRef = (app.tree?.children ?? null) as FileNode[] | null
+  const cacheKey = `${app.projectName ?? ''}|${app.project?.rootPath ?? ''}|${treeRef === null ? 'none' : 'tree'}`
+  // 树内容变更会换引用 → key 不变但内容变：引用也纳入失效判断
+  if (
+    contextGuard.cachedStableContext &&
+    contextGuard.cachedStableContext.key === cacheKey &&
+    contextGuard.cachedStableTreeRef === treeRef
+  ) {
+    return contextGuard.cachedStableContext.content
+  }
+
   const parts: string[] = []
   if (app.projectName) {
     parts.push(`# 项目上下文\n项目名称: ${app.projectName}\n`)
@@ -674,19 +593,50 @@ async function buildContext(references?: string[], iteration: number = 0): Promi
     }
   }
   if (contextGuard.cachedTreePart) parts.push(contextGuard.cachedTreePart)
-  // P1-2 文件清单按需注入：首轮给全量路径索引供 AI 定位，后续轮次给精简目录概要
-  // 全量清单 ~2.5k token，后续轮次纯属冗余（路径不变）→ 换 ~100 token 概要 + search_files 兜底
-  if (iteration === 0) {
-    if (contextGuard.cachedFileListPart) parts.push(contextGuard.cachedFileListPart)
-  } else {
-    if (contextGuard.cachedFileListCondensed) parts.push(contextGuard.cachedFileListCondensed)
+  // P0-1：文件清单（全量路径索引）属稳定内容——固化进缓存前缀（首轮/后续同版）。
+  // 旧"首轮全量/后续精简"的动态切换会破坏第二条 system 的跨轮一致性（缓存失效根因），
+  // 全量清单 ~2.5K token 命中缓存后计费 ≈0.25K 等价，稳定性的价值远大于名义 token。
+  if (contextGuard.cachedFileListPart) parts.push(contextGuard.cachedFileListPart)
+
+  const content = parts.join('\n')
+  contextGuard.cachedStableContext = { key: cacheKey, content }
+  contextGuard.cachedStableTreeRef = treeRef
+  return content
+}
+
+/** 构建易变上下文（每轮重建；组装进消息流尾部，不作为 system）。
+ *  P3（2026-11-02，PRD §11.1）结构化返回：content 与 blocks 同源生成——
+ *  blocks 是注入清单面板（ContextPanel）的数据源，content 与旧返回值逐字节一致。 */
+async function buildVolatileContext(references?: string[], iteration: number = 0): Promise<VolatileContextResult> {
+  const app = useAppStore.getState()
+  const parts: string[] = []
+  const blocks: ContextBlock[] = []
+  // P3 会话级排除集（面板"移除×"）：命中 removableKey 的块不进 content，
+  // 但元数据照登（面板需显示"已移除"状态与恢复入口）
+  const excluded = useAIStore.getState().excludedContextKeys
+  /** P3 块记录器：push 文本的同时登记块元数据（token 面板数据源） */
+  const push = (block: Omit<ContextBlock, 'estTokens' | 'content'>, text: string): void => {
+    if (block.removableKey !== null && excluded.includes(block.removableKey)) {
+      blocks.push({ ...block, estTokens: 0, content: '' })
+      return
+    }
+    parts.push(text)
+    blocks.push({ ...block, estTokens: estimateTokens(text), content: text })
   }
+  // 环境事实（P5，2026-10-31）：注入当前日期——竞品标配；"最新/今天"类问题
+  // 判断与 web_search 时效过滤都依赖它。P0-1 移入易变尾部（日期每日变化，不能进稳定前缀）。
+  const now = new Date()
+  const week = ['日', '一', '二', '三', '四', '五', '六'][now.getDay()]
+  const pad = (n: number) => String(n).padStart(2, '0')
+  push({ kind: 'env', name: '环境事实', itemCount: 1, removableKey: null, pinnablePath: null },
+    `# 环境事实\n今天是 ${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}（星期${week}），时区 Asia/Shanghai\n`)
 
   // 对标 Trae：活动文件只注入相对路径，不注入绝对路径
   // 旧方案注入绝对路径（root + '/' + activeTab），AI 易复制绝对路径作为 read_file 参数 → E_PATHS_FORMAT
   // Trae 原则：上下文只展示相对路径形式的文件信息，切断 AI 复制绝对路径的源头
   if (app.activeTab) {
-    parts.push(`## 当前活动文件\nPath: ${app.activeTab}\n（read_file 直接用此相对路径，如 "${app.activeTab}"）\n`)
+    push({ kind: 'env', name: `活动文件 ${app.activeTab}`, itemCount: 1, removableKey: 'active-tab', pinnablePath: null },
+      `## 当前活动文件\nPath: ${app.activeTab}\n（read_file 直接用此相对路径，如 "${app.activeTab}"）\n`)
   }
 
   // 用户显式引用的文件（拖入对话的文件）——对标 Trae # 引用机制（Pillar D）：
@@ -777,7 +727,8 @@ async function buildContext(references?: string[], iteration: number = 0): Promi
       }
 
       contextGuard.cachedRefSymbols = { refsKey, entries: cachedEntries }
-      parts.push(`## 用户引用文件（已注入内容，无需重复 read_file 除非需要更多细节）\n${refBlocks.join('\n\n')}\n`)
+      push({ kind: 'refs', name: `用户引用文件 ×${refBlocks.length}`, itemCount: refBlocks.length, removableKey: 'refs', pinnablePath: refs[0] ?? null },
+        `## 用户引用文件（已注入内容，无需重复 read_file 除非需要更多细节）\n${refBlocks.join('\n\n')}\n`)
     } else {
       // 后续轮次：符号概览 + 路径（与已读文件一致，省 token）；首轮已注入完整内容
       // 缓存失效条件：refs 集合变化，或任一引用文件被 AI 编辑过（conversationContext 标记 modified）
@@ -811,7 +762,8 @@ async function buildContext(references?: string[], iteration: number = 0): Promi
         if (e.symbols) return `### ${display}\nPath: ${e.abs} (${e.lineCount} 行${e.linePart ? `，用户选区 ${e.linePart}` : ''})\n${e.symbols}`
         return `- ${e.abs} (${e.lineCount} 行，无可识别符号)`
       })
-      parts.push(`## 用户引用文件（首轮已注入符号概览；如需实现细节用 read_file 读取，命中缓存不耗 I/O）\n${refLines.join('\n\n')}\n`)
+      push({ kind: 'refs', name: `用户引用文件（符号）×${entries.length}`, itemCount: entries.length, removableKey: 'refs', pinnablePath: refs[0] ?? null },
+        `## 用户引用文件（首轮已注入符号概览；如需实现细节用 read_file 读取，命中缓存不耗 I/O）\n${refLines.join('\n\n')}\n`)
     }
   }
 
@@ -821,7 +773,12 @@ async function buildContext(references?: string[], iteration: number = 0): Promi
   // 效果：每轮省 3000-5000 token（10 文件时），18 轮省 ~54000-90000 token。
   const ai = useAIStore.getState()
   const ctxFiles = ai.conversationContext.files
-  const ctxPaths = Object.keys(ctxFiles)
+  // P1-5（20261102 二阶 PRD）：已读清单上限 20 条（按最近读取排序截断）——
+  // 长会话 30+ 文件时清单每行 30-80 token 全价重发，超出部分对近期决策无增量
+  // （被截断的文件需要时按路径 read_file 即回）。上限内维持原序（最近读取优先）。
+  const MAX_READ_LIST = 20
+  const ctxPathsAll = Object.keys(ctxFiles).sort((a, b) => (ctxFiles[b].readAt ?? '').localeCompare(ctxFiles[a].readAt ?? ''))
+  const ctxPaths = ctxPathsAll.slice(0, MAX_READ_LIST)
   if (ctxPaths.length > 0) {
     const lines = ctxPaths.map(p => {
       const f = ctxFiles[p]
@@ -840,7 +797,8 @@ async function buildContext(references?: string[], iteration: number = 0): Promi
       else status = iteration === 0 ? '符号概览见下方；完整内容已存于上下文缓存（read_file 重读命中缓存，不耗 I/O）' : '完整内容已存于上下文缓存（read_file 重读命中缓存，不耗 I/O）；结构信息用 search_codebase 查询'
       return `- ${p} (${lineCount}行, ${status})`
     })
-    parts.push(`## 已读取文件清单（无需重复读取，除非标记"已修改"）\n${lines.join('\n')}\n`)
+    push({ kind: 'read-files', name: `已读文件清单 ×${ctxPaths.length}`, itemCount: ctxPaths.length, removableKey: 'read-files', pinnablePath: ctxPaths[0] ?? null },
+      `## 已读取文件清单（无需重复读取，除非标记"已修改"）\n${lines.join('\n')}\n`)
 
     // 符号概览：仅首轮注入（帮 AI 规划），后续轮次交给检索层（search_codebase 查 codeIndex）
     // 方案 D：partial 文件解除排除——符号已基于已读行段并集提取（见 updateFileInContext），
@@ -851,13 +809,14 @@ async function buildContext(references?: string[], iteration: number = 0): Promi
         .sort((a, b) => (ctxFiles[b].readAt ?? '').localeCompare(ctxFiles[a].readAt ?? ''))
         .map(p => `### ${p}${ctxFiles[p].partial ? '（符号基于已读行段）' : ''}\n${ctxFiles[p].cachedSymbols}`)
       if (symbolParts.length > 0) {
-        parts.push(`## 已读文件符号概览（结构索引；需实现细节用 read_file 读取，命中缓存不耗 I/O）\n${symbolParts.join('\n\n')}\n`)
+        push({ kind: 'symbols', name: `已读文件符号概览 ×${symbolParts.length}`, itemCount: symbolParts.length, removableKey: 'symbols', pinnablePath: null },
+          `## 已读文件符号概览（结构索引；需实现细节用 read_file 读取，命中缓存不耗 I/O）\n${symbolParts.join('\n\n')}\n`)
       }
     }
   }
 
   // 画板节点已读索引（画板域的 conversationContext 等价物，2026-09）：详情查询结果
-  // 在 messages 里会被老化截断，此处常驻注入"哪些节点已查过、prompt 规模"——
+  // 在 messages 里超预算压缩时会被截断，此处常驻注入"哪些节点已查过、prompt 规模"——
   // AI 失忆时看得到"节点X已查（2100字）"而不是彻底空白的记忆，避免为确认
   // 已知信息重拍快照（每次全量重发 40K+）。未查过的节点才是合法查询对象。
   const aiStore = useAIStore.getState()
@@ -868,7 +827,8 @@ async function buildContext(references?: string[], iteration: number = 0): Promi
       const e = readIdx[id]
       return `- ${id}「${e.title}」（prompt ${e.promptChars} 字，详情已查过——重查无新信息，仅当 prompt 被改写后才需再查）`
     })
-    parts.push(`## 画板节点已查索引（include_details 已查过详情的节点；不要为确认已知信息重拍快照）\n${readLines.join('\n')}\n`)
+    push({ kind: 'canvas-read', name: `画板已查节点 ×${readNodeIds.length}`, itemCount: readNodeIds.length, removableKey: 'canvas-read', pinnablePath: null },
+      `## 画板节点已查索引（include_details 已查过详情的节点；不要为确认已知信息重拍快照）\n${readLines.join('\n')}\n`)
   }
 
   // P1-A 资产注册表（2026-09，GCM/CoAgent 移植）：画板域的 repo map 等价物。
@@ -919,13 +879,14 @@ async function buildContext(references?: string[], iteration: number = 0): Promi
         }
         if (lines.length > 0) {
           const cull = snap.node_count > 60 ? `\n（共 ${snap.node_count} 节点，列表超 60 已截断——未列出的用 canvas_get_snapshot 查）` : ''
-          parts.push(`## 画板资产注册表（结构目录，常驻；规划连线/找节点查此表用 id，**内容改写才需 canvas_get_snapshot include_details**）\n${lines.slice(0, 60).join('\n')}${cull}\n`)
+          push({ kind: 'canvas-registry', name: `画板资产注册表 ×${Math.min(snap.node_count, 60)}`, itemCount: Math.min(snap.node_count, 60), removableKey: 'canvas-registry', pinnablePath: null },
+            `## 画板资产注册表（结构目录，常驻；规划连线/找节点查此表用 id，**内容改写才需 canvas_get_snapshot include_details**）\n${lines.slice(0, 60).join('\n')}${cull}\n`)
         }
       }
     }
   } catch { /* canvas 未就绪时静默跳过 */ }
 
-  return parts.join('\n')
+  return { content: parts.join('\n'), blocks }
 }
 
 /** 检测项目使用的包管理器 */
@@ -1064,29 +1025,20 @@ interface McpToolSchema {
 // MCP schema 缓存 TTL（缓存本体在 contextGuard.mcpSchemasCache / mcpCacheTs，P2-10）
 const MCP_CACHE_TTL = 30_000
 
-/** 拉取当前用户所有启用的 MCP 服务器工具 schema（带缓存）。失败时返回空数组，不阻塞对话。 */
+/** 拉取当前用户所有启用的 MCP 服务器工具 schema（带缓存）。失败时返回空数组，不阻塞对话。
+ * 2026-10-30 本地直连改造：改走 Electron 主进程（mcpListTools），不再请求后端。 */
 async function loadMcpToolSchemas(): Promise<McpToolSchema[]> {
   // 缓存命中
   if (contextGuard.mcpSchemasCache && Date.now() - contextGuard.mcpCacheTs < MCP_CACHE_TTL) {
     return contextGuard.mcpSchemasCache
   }
   try {
-    const token = useAuthStore.getState().token
-    if (!token) return []
-    const res = await fetch(`${API_BASE_URL}/api/client/mcp/tools`, {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-    if (!res.ok) {
-      console.warn('[MCP] 拉 tools 失败:', res.status)
-      return []
-    }
-    const json = await res.json()
-    const schemas = (json?.data?.schemas ?? []) as McpToolSchema[]
+    const schemas = (await loadLocalMcpSchemas()) as McpToolSchema[]
     contextGuard.mcpSchemasCache = schemas
     contextGuard.mcpCacheTs = Date.now()
     return schemas
   } catch (e) {
-    console.warn('[MCP] 拉 tools 异常:', e)
+    console.warn('[MCP] 本地拉 tools 异常:', e)
     return []
   }
 }
@@ -1196,10 +1148,55 @@ export const useAIStore = create<AIState>()(
   activeTaskId: null,
   streamingTasks: {},
   abortControllers: {},
+
+  // 项目对话隔离（多项目并行 2026-10-30）：初始无任何项目槽
+  projectSessions: {},
+  switchProjectSession: (fromRoot, toRoot) => {
+    if (fromRoot === toRoot) return
+    const s = get()
+    // 1) 归档旧项目对话（顶层是激活项目对话的真相源）
+    const sessions = { ...s.projectSessions }
+    if (fromRoot) {
+      sessions[fromRoot] = {
+        messages: s.messages,
+        currentConversationId: s.currentConversationId,
+        currentPlan: s.currentPlan,
+        totalTokens: s.totalTokens,
+        conversationContext: s.conversationContext,
+        aiCreatedFiles: s.aiCreatedFiles,
+        canvasNodeReadIndex: s.canvasNodeReadIndex,
+        inputDraft: s.inputDraft,
+      }
+    }
+    // 2) 拒绝未决审批/选择（全局瞬态，不跨项目保留——Promise 悬挂会 60s 超时自动拒）
+    if (s.pendingCommandApproval) s.pendingCommandApproval.resolve(false)
+    // 3) 恢复目标项目对话（无记录 = 全新会话）
+    const target = sessions[toRoot]
+    set({
+      projectSessions: sessions,
+      messages: target?.messages ?? [],
+      currentConversationId: target?.currentConversationId ?? null,
+      currentPlan: target?.currentPlan ?? [],
+      totalTokens: target?.totalTokens ?? 0,
+      conversationContext: target?.conversationContext ?? { files: {} },
+      aiCreatedFiles: target?.aiCreatedFiles ?? {},
+      canvasNodeReadIndex: target?.canvasNodeReadIndex ?? {},
+      inputDraft: target?.inputDraft ?? '',
+      pendingUserChoice: null,
+      pendingCommandApproval: null,
+    })
+  },
+  dropProjectSession: (rootPath) =>
+    set((s) => {
+      const { [rootPath]: _drop, ...rest } = s.projectSessions
+      return { projectSessions: rest }
+    }),
   contextCompacted: null,
   /** 输入草稿：MessageInput 的 text 同步到此，供 TaskSwitcher 切任务前确认 */
   inputDraft: '',
   currentConversationId: null,
+  /** P0-3 尾部优先加载：更早历史补拉游标（null=无更早消息） */
+  olderMessagesCursor: null as { convId: number; beforeId: number | null; hasMore: boolean } | null,
   /** 对话阶段状态机：初始 idle，send 时切到 planning/executing */
   phase: 'idle',
   /** P1-5 Agent：当前激活的 Agent ID（@Agent 触发，null 表示不使用 Agent） */
@@ -1214,8 +1211,19 @@ export const useAIStore = create<AIState>()(
   conversationContext: { files: {} } as {
     files: Record<string, ContextFileEntry>
   },
-  /** 硬中断信号：read_file 第4次全量读同一大文件时置 true，主循环检测后 break 并复位 */
-  forceBreakLoop: false,
+  // ============ P3 上下文管理（2026-11-02，PRD §11）============
+  /** 最近一轮块清单（注入面板数据源；每轮请求组装时刷新） */
+  contextBlocks: [] as ContextBlock[],
+  /** 会话级排除集（面板移除×写入） */
+  excludedContextKeys: [] as string[],
+  /** 消耗归因四分类（主循环 token 累计点分类写入） */
+  usageBreakdown: EMPTY_USAGE_BREAKDOWN,
+  /** 面板移除/恢复切换（removableKey 命中即下轮起跳过注入） */
+  toggleContextBlock: (key: string) => set((s) => ({
+    excludedContextKeys: s.excludedContextKeys.includes(key)
+      ? s.excludedContextKeys.filter((k) => k !== key)
+      : [...s.excludedContextKeys, key],
+  })),
   /** 画板节点已读索引（会话级）：include_details 查过的节点登记，防消息老化失忆后连环重拍快照 */
   canvasNodeReadIndex: {},
   /** 登记已查详情的画板节点（覆盖式更新 readAt/promptChars；节点删除后旧条目无害残留，快照未命中即失效） */
@@ -1250,11 +1258,7 @@ export const useAIStore = create<AIState>()(
         const unionContent = segmentsToContent(segs)
         return { content, readAt: now, modified: false, stale: false, partial: true, cachedLines: opts?.cachedLines ?? range.end, cachedTokens: estimateTokens(unionContent), cachedSymbols: extractFileSymbols(unionContent, path), segments: segs, totalLines: range.totalLines }
       }
-      // 全量写（create_file/edit_file/全量读）：直接完整缓存，旧区间作废；
-      // 内容变了 → 该文件的区间级重复读计数必须重置（后续重读是合理新需求）
-      for (const k of Object.keys(contextGuard.rangeReadCount)) {
-        if (k.startsWith(`${path}#`)) delete contextGuard.rangeReadCount[k]
-      }
+      // 全量写（create_file/edit_file/全量读）：直接完整缓存，旧区间作废
       return { content, readAt: now, modified: false, stale: false, partial: opts?.partial ?? false, cachedLines: opts?.cachedLines, cachedTokens: estimateTokens(content), cachedSymbols: extractFileSymbols(content, path), segments: undefined, totalLines: undefined }
     }
     // 多任务并行：后台任务流式中读的文件 → 写入该任务自己的 context 槽，避免污染前台任务
@@ -1277,10 +1281,6 @@ export const useAIStore = create<AIState>()(
   markFileModified: (path) => set((s) => {
     // P12 联动：AGENTS.md 被编辑 → 项目记忆缓存失效，下一轮 buildContext 重新读取
     if (path === 'AGENTS.md' && contextGuard.cachedAgentsMd) contextGuard.cachedAgentsMd = null
-    // 方案 B：文件被修改 → 该文件全部区间级重复读计数重置（修改后重读是合理新需求，不能误伤）
-    for (const k of Object.keys(contextGuard.rangeReadCount)) {
-      if (k.startsWith(`${path}#`)) delete contextGuard.rangeReadCount[k]
-    }
     // 多任务并行：后台任务流式中改的文件 → 标到该任务自己的 context 槽
     const bgTask = findBackgroundStreamingTask(s)
     if (bgTask) {
@@ -1333,10 +1333,9 @@ export const useAIStore = create<AIState>()(
   /** 清空 context（新对话/切换对话时调用） */
   resetContext: () => {
     contextGuard.cachedRefSymbols = null
-    // 方案 B：文件缓存清零 = 上下文清零，区间级重复读计数必须同步清零（否则新对话首读被误判为重复）
-    contextGuard.rangeReadCount = {}
     // 画板已读索引同步清零（会话级生命周期，与新会话的画板状态无关）
-    set({ conversationContext: { files: {} }, canvasNodeReadIndex: {} })
+    // P3：块清单/排除集/归因随会话清零（面板展示与新会话对齐）
+    set({ conversationContext: { files: {} }, canvasNodeReadIndex: {}, contextBlocks: [], excludedContextKeys: [], usageBreakdown: EMPTY_USAGE_BREAKDOWN })
   },
   /** 从后端恢复 context（loadConversations 时调用） */
   restoreContext: (ctx) => {
@@ -1348,8 +1347,6 @@ export const useAIStore = create<AIState>()(
   },
   /** 任务级隔离（对标 Trae 新任务上下文清理）：旧任务文件标 stale，全文不再注入只留清单；AI 重读时自动复活 */
   markAllFilesStale: () => set((s) => {
-    // 方案 B：标 stale = 后续重读是合理复活（旧内容已可能过时），区间级重复读计数清零避免误伤
-    contextGuard.rangeReadCount = {}
     const files: typeof s.conversationContext.files = {}
     for (const [p, f] of Object.entries(s.conversationContext.files)) {
       files[p] = { ...f, stale: true }
@@ -1384,31 +1381,22 @@ export const useAIStore = create<AIState>()(
     const convId = get().currentConversationId
     return contextGuard.pinnedWorkset.some((e) => e.convId === convId && e.path === path)
   },
+  /** P3 面板钉住切换（注入清单 📌 按钮）：手动加入/移出工作集（LRU 上限 3，
+   *  与 bumpFullReadCount 的缺页钉住同池——已钉住则取消钉住） */
+  pinContextFile: (path) => {
+    const convId = get().currentConversationId
+    const ws = contextGuard.pinnedWorkset.filter((e) => e.convId === convId)
+    const idx = ws.findIndex((e) => e.path === path)
+    if (idx >= 0) ws.splice(idx, 1)
+    else ws.push({ path, convId })
+    contextGuard.pinnedWorkset = ws.slice(-3)
+  },
   /** 查询同文件重复全量读计数（未读过或跨会话返回 0） */
   getFullReadCount: (path) => {
     const convId = get().currentConversationId
     const entry = contextGuard.fileFullReadCount[path]
     if (!entry || entry.convId !== convId) return 0
     return entry.count
-  },
-  /** 区间级重复真读计数自增（方案 B；key = "path#start-end"，按 conversationId 隔离） */
-  bumpRangeReadCount: (path, startLine, endLine) => {
-    const convId = get().currentConversationId
-    const key = `${path}#${startLine}-${endLine}`
-    const entry = contextGuard.rangeReadCount[key]
-    if (!entry || entry.convId !== convId) {
-      contextGuard.rangeReadCount[key] = { count: 1, convId }
-      return 1
-    }
-    entry.count += 1
-    return entry.count
-  },
-  /** 重置某文件的全部区间级重复读计数（edit/外部修改/stale 复活后：重读是合理新需求） */
-  resetRangeReadCount: (path) => {
-    const prefix = `${path}#`
-    for (const k of Object.keys(contextGuard.rangeReadCount)) {
-      if (k.startsWith(prefix)) delete contextGuard.rangeReadCount[k]
-    }
   },
   /** 同路径 list_directory 重复调用计数自增（按 conversationId 隔离：会话切换自动重置） */
   bumpListDirCount: (path) => {
@@ -1635,10 +1623,28 @@ export const useAIStore = create<AIState>()(
     const s = get()
     // 估算函数：chars/4（中英混合的经验近似）
     const est = (msgs: ChatMessage[]) => Math.ceil(msgs.reduce((n, m) => n + (m.content?.length ?? 0) + (m.thinking?.length ?? 0), 0) / 4)
-    const KEEP = 6 // 与消息老化窗口 TAIL_KEEP 对齐：保留最近 6 条
+    // P1-5（20261102 二阶 PRD）：压缩地板改 token 预算制（对标 Cline 保尾 20K /
+    // opencode 15K）。旧 KEEP=6 条计数制的漏洞：每条工具结果可达 16K 字符，
+    // 6 条 = 最高 ~24K token 地板（实测压后仍 78-80K 的大头之一）；且极小尾部
+    // （连续短消息）6 条才 ~200 token，丢掉了本可保留的近期工作记忆。
+    // 预算制：从尾部往前累计到 20K token 截断；下限 6 条（预算未满也保 6 条近事），
+    // 上限不限（单条超大时至少保 2 条——正在用的上下文不丢）。
+    const KEEP_TOKENS = 20000
+    const KEEP_MIN = 6
     const estTokensBefore = est(s.messages)
-    const removedMessages = Math.max(0, s.messages.length - KEEP)
-    const kept = s.messages.slice(-KEEP)
+    let tailTokens = 0
+    let keepCount = 0
+    for (let i = s.messages.length - 1; i >= 0; i--) {
+      const m = s.messages[i]
+      const mt = Math.ceil(((m.content?.length ?? 0) + (m.thinking?.length ?? 0)) / 4)
+      if (tailTokens + mt > KEEP_TOKENS && keepCount >= KEEP_MIN) break
+      tailTokens += mt
+      keepCount++
+      if (keepCount >= s.messages.length) break
+    }
+    keepCount = Math.max(2, keepCount)
+    const removedMessages = Math.max(0, s.messages.length - keepCount)
+    const kept = s.messages.slice(-keepCount)
     // 文件上下文清单化：全文不再注入，保留路径清单供 AI 按需重读（buildContext 对 stale 只注入清单）
     const files: AIState['conversationContext']['files'] = {}
     for (const [p, f] of Object.entries(s.conversationContext.files)) {
@@ -1670,6 +1676,9 @@ export const useAIStore = create<AIState>()(
     // 对标 Trae Work：流式期间切换任务不终止对话（任务切换 ≠ 历史上的"模式切换"）
     const streamTaskId = s0.activeTaskId
     let streamConvId = s0.currentConversationId
+    // P3A 轮次分组：本次对话 ID——同一次 send 内所有工具批次的 checkpoint 共享，
+    // 「修改轮次」UI 按此归为一轮（用户语义：一轮 = 一次对话）
+    const sendRoundId = genId()
     // P5② 遥测：本任务工具批次计数（executeToolBatch 每次调用 +1，收尾上报平均步数）
     let taskStepCount = 0
     // P6① 预览胶水：文件落盘后 reload 本地预览节点的防抖句柄
@@ -1842,6 +1851,16 @@ export const useAIStore = create<AIState>()(
       return
     }
 
+    // P3-2（20261102 二阶 PRD）恢复会话首次 send 的新鲜度提示：
+    // loadConversation 恢复的消息带历史快照（文件当时的行数/内容），恢复后磁盘可能
+    // 已变。首次 send 检测到恢复态（首条消息是 server- 前缀=从后端加载）时把
+    // 提示拼进本轮触发文本——AI 开局即知"历史是快照，动手前 read_file 拿真现状"，
+    // 不再靠"行数字符数对不上"侦探推理。volatile 位置（随本轮消息走，不留历史）。
+    const isRestoredSession = getMsgs().some((m) => m.id.startsWith('server-'))
+    const freshnessNotice = isRestoredSession
+      ? '\n\n〔会话恢复提示〕以上历史是从持久化恢复的快照：其中提到的文件内容/行数是当时状态，与当前磁盘可能不一致（文件可能在恢复前被修改过）。涉及"继续改某个文件"时，先 read_file 该文件确认当前实际内容再动手，不要依据历史快照中的行号直接 edit_file。'
+      : ''
+
     // 添加用户消息
     const userMsg: ChatMessage = {
       id: genId(),
@@ -1882,10 +1901,17 @@ export const useAIStore = create<AIState>()(
 
     // P1 分层提示词（2026-09）：L2/L3 触发文本初始化——本轮用户消息 + 本会话已有消息
     // （追问/历史上下文中命中关键词同样需要 L2/L3，如用户先问"帮我画张图"再追问"改成连续剧情"）。
-    // 简单拼接 messages 的 content 即可（关键词匹配不需要精确分词），上限 8000 字防极端长会话膨胀
+    // 简单拼接 messages 的 content 即可（关键词匹配不需要精确分词）。
+    // P2-3 触发扫描降本（2026-11-02，PRD §10.4）：8000→3000 字——关键词匹配只需覆盖
+    // 近期轮次，8000 字全量扫描在长会话中每次 send 都 O(n) 白扫
     const priorTexts = getMsgs().slice(-10).map((m) => m.content).join('\n')
-    contextGuard.layeredTriggerText = `${content.trim()}\n${priorTexts}`.slice(0, 8000)
+    contextGuard.layeredTriggerText = `${content.trim()}\n${priorTexts}`.slice(0, LAYER_TRIGGER_SCAN_LIMIT)
     contextGuard.videoNodeTouched = false
+    // P2-3 分层激活窗口重置：与 layeredTriggerText 同生命周期（每 send 开始清零）。
+    // 反向词只看本轮新用户消息（resolveLayerActivation 消费，防历史里的"代码"永久压制）
+    // P2-1 扩展：L1 BASE 轨道同生命周期（画板域知识按需注入）
+    const newUserContentForLayers = content.trim()
+    contextGuard.layerActivation = { baseActiveUntil: null, storyActiveUntil: null, directorActiveUntil: null }
 
     // 剧本路由硬守卫状态（2026-09）：scriptDetected = 任务文本命中剧本类特征
     // （复用 L2 STORY 触发词 + 长度门槛——短指令"画只猫"不是剧本）；
@@ -1953,7 +1979,15 @@ export const useAIStore = create<AIState>()(
     // 对标 Trae：context 必须每轮迭代重建（而非 send 时一次性快照）——
     // 快照不包含迭代中 read_file 新读的文件，消息老化（TAIL_KEEP≈1.5 轮）后 AI 失忆重读。
     // 每轮重建时新读文件的符号概览同步注入，AI 始终有结构索引可用。
-    const buildContextFresh = (iteration: number = 0) => buildContext(references, iteration)
+    // P3：返回 { content, blocks }——blocks 刷进 store（注入清单面板数据源）；
+    //     content 沿旧路径消费（buildLLMMessages 的 volatileContext 形参仍收 string）
+    const buildContextFresh = async (iteration: number = 0): Promise<string> => {
+      const { content, blocks } = await buildVolatileContext(references, iteration)
+      // P3-2：恢复会话首轮 volatile 追加新鲜度提示（volatile 位置随本轮走，不进历史）
+      const withNotice = iteration === 0 && freshnessNotice ? content + freshnessNotice : content
+      useAIStore.setState({ contextBlocks: blocks })
+      return withNotice
+    }
 
     /**
      * 根据 phase 动态拼装 system prompt（direction B 核心）
@@ -1964,26 +1998,45 @@ export const useAIStore = create<AIState>()(
      * L1 BASE 常驻（执行纪律/节点边类型/连线纪律/工作流）；
      * L2 STORY（连续叙事/漫剧/成片关键词命中）与 L3 DIRECTOR（导演式 video prompt 关键词
      * 或会话中已创建过 video 节点）按需追加。触发判定基于本轮任务累计的用户/AI 文本
-     * （sendText + 迭代中 assistant 内容），一旦命中持续生效（任务中途追问不需重复触发）。
+     * （sendText + 迭代中 assistant 内容）。
+     *
+     * P2-3 分层激活窗口（2026-11-02，PRD §10.3）：旧"一旦命中持续生效"改为窗口制——
+     * L2 触发后 STORY_ACTIVE_WINDOW（10）轮、L3 触发后 DIRECTOR_ACTIVE_WINDOW（5）轮内无
+     * canvas_* 调用则退出；反向关键词（代码/编译/bug/测试等）立即退出。
+     * 状态由主循环每轮 resolveLayerActivation 更新（消费上轮工具信号+本轮用户消息），
+     * buildSystemContent 只读 contextGuard.layerActivation 渲染注入。
+     * P2-3 TERM 单插值（PRD §10.2）：术语口径只保留在 L2；L2 未注入而 L3 命中时
+     * 在 L3 前补插值，双 L 同轮不再重复 ~2.5K token。
+     *
+     * P0-2 单协议化（2026-11-01）：fcEnabled 判定删除——工具调用统一走原生 FC。
+     * supports_fc=false 的模型由服务端清空 tools（chat.py），客户端自然收不到
+     * tool_calls 事件，降级为无工具纯对话，无需前端开关。
      */
     const buildSystemContent = (): string => {
       const phase = getPhase()
-      const parts = [SYSTEM_PROMPT]
+      const parts = [buildSystemPrompt()]
 
-      // 画板工作台为唯一外壳：注入场景能力指引（画布 L1 + L2/L3 按需 + 编码 + 办公）。
-      // 注意：Agent 人设由后端注入（chat.py P1-5 链路，前端只传 agentId），
-      // 此处不注入任何 Agent 人设——知小黄等是用户可改的默认 Agent，不是“模式人设”
-      parts.push(CANVAS_PROMPT_BASE)
+      // 画板工作台为唯一外壳：注入场景能力指引。
+      // P2-1（20261102 二阶）：L0 GATE 常驻（安全纪律+探测声明 ~100字）；
+      // L1 BASE 画板域知识（节点/边类型/连线范式 ~2.5K）改为状态机按需注入——
+      // 纯编码/办公任务不再每轮背负画板手册。注意：Agent 人设由后端注入
+      // （chat.py P1-5 链路，前端只传 agentId），此处不注入任何 Agent 人设
+      parts.push(CANVAS_PROMPT_GATE)
 
-      // 分层注入：L2/L3 触发检测（累计任务文本，含 sendText 与历史 assistant 内容）
-      const taskText = contextGuard.layeredTriggerText
-      if (CANVAS_STORY_TRIGGERS.some((kw) => taskText.includes(kw))) {
+      // 分层注入：P2-3 激活窗口判定（状态机结果，主循环每轮更新）
+      const layerAct = contextGuard.layerActivation
+      const baseActive = layerAct.baseActiveUntil !== null
+      const storyActive = layerAct.storyActiveUntil !== null
+      const directorActive = layerAct.directorActiveUntil !== null
+      if (baseActive) {
+        parts.push(CANVAS_PROMPT_BASE)
+      }
+      if (storyActive) {
         parts.push(CANVAS_PROMPT_STORY)
       }
-      if (
-        CANVAS_DIRECTOR_TRIGGERS.some((kw) => taskText.includes(kw)) ||
-        contextGuard.videoNodeTouched
-      ) {
+      if (directorActive) {
+        // P2-3：L2 已含 TERM_VIDEO_SEGMENT——仅 L3 单独注入时补，避免同轮双插值
+        if (!storyActive) parts.push(TERM_VIDEO_SEGMENT)
         parts.push(CANVAS_PROMPT_DIRECTOR)
       }
 
@@ -2061,43 +2114,93 @@ export const useAIStore = create<AIState>()(
     // 给 AI 约 30 轮主动总结窗口（软收尾优先于硬中断，避免任务被截断）
     const MAX_ITERATIONS = 300
     const SOFT_STEP_LIMIT = 270
-    /** 上下文 token 上限：按模型真实窗口自适应（P10.1 修复，废除固定 48K 硬限）
-     * 对标 Cline 公式 maxAllowed = max(contextWindow − 40K, contextWindow × 0.8)：
-     * 128K 窗口用 98K、200K 用 160K、64K 用 32K——窗口越大可用越多，旧 48K 硬限
-     * 把 128K 模型的利用率压到 38%（Claude Code 用满 93.5% 才压缩）。
-     * - context_window 缺失（旧后台未配置）时回退 128K 基准
-     * - normal：max(W − 40K, W × 0.8)；lossless：直接用满 W × 0.94（保留输出余量） */
+    /** 上下文 token 上限（C1 双约束 + P1-1 缓存感知，20261102 二阶 PRD §3）：
+     * 触发线 = min(窗口 − 8K 输出预留, 窗口 × 触发率)。
+     * 触发率随缓存状态自适应（P0 实测 2026-11-02：中转网关 cached_tokens=0 全价）：
+     * - 缓存在工作（最近 3 轮累计 cached/input ≥ 0.3）→ 0.92（对齐 Claude Code，
+     *   命中部分 0.1×，上下文用满的边际成本低，压早了反而多付摘要调用）
+     * - 无缓存（< 0.3）→ 0.80（gemini-cli 无缓存参照是 0.5，过激伤长任务连贯；
+     *   80% 是我们实测过的旧线；无缓存时每轮全价，压早省的钱 > 摘要调用成本）
+     * 窗口大小来自后台模型配置（128K 只是回退值，非固定）。lossless 恒 0.94
+     * （该模式语义是"尽量不压"，不受缓存状态影响）。 */
     const modelWindowRaw = customModel
       ? (customModel.contextWindow || 128000)
       : (currentModel?.context_window ?? 128000)
     const modelWindow = Math.max(32000, modelWindowRaw || 128000)
+    // P1-1：最近 3 轮缓存命中率（usageBreakdown.cached 是 A4 建的会话累计）
+    const _bd = useAIStore.getState().usageBreakdown
+    const _cacheRate = (_bd.base + _bd.history + _bd.toolResults) > 0
+      ? _bd.cached / (_bd.base + _bd.history + _bd.toolResults)
+      : 0
+    const _cachedAwareRatio = _cacheRate >= 0.3 ? 0.92 : 0.80
     const MAX_CONTEXT_TOKENS =
       get().chatMode === 'lossless'
         ? Math.floor(modelWindow * 0.94)
-        : Math.max(modelWindow - 40000, Math.floor(modelWindow * 0.8))
-    /** 单次任务总 token 预算：达到 80% 时提醒 AI 尽快完成，达到 100% 时强制结束
-     * 对标 Trae：基于 token 预算控制而非迭代次数，让复杂任务有足够空间完成
-     * w5 计费对齐口径校准：预算 = Σ 每轮模型实际处理量（含全量重发）——实测无缓存
-     * 网关（deepseek-v4-flash）21 轮任务真实计费 77 万，33 轮手工路径 90+ 万。
-     * normal: 1.5M（约 40 轮 ReAct），lossless: 3M */
-    const MAX_TOTAL_TOKEN_BUDGET = get().chatMode === 'lossless' ? 3000000 : 1500000
+        : Math.min(modelWindow - 8000, Math.floor(modelWindow * _cachedAwareRatio))
+    /** C2（20261102）：任务级 token 预算体系已退役（MAX_TOTAL_TOKEN_BUDGET /
+     * effectiveBudgetLimit / budgetWarningSent / 审批卡整体删除）——
+     * totalTokensConsumed 保留仅供 debugLog 统计（消耗归因面板另有 usageBreakdown） */
     let totalTokensConsumed = 0
-    let budgetWarningSent = false
 
     /** 死循环兜底：
      * 1. 连续 3 次完全相同的成功调用 → 跳出（AI 在无效重复读取）
      * 2. 连续 5 次相同签名的工具调用（含失败）→ 跳出（AI 在无意义重试，如反复 edit_file 失败）
-     * 对标 Trae：区分"成功死循环"（AI 未理解结果）和"失败死循环"（AI 无法取得正确上下文） */
-    let lastSuccessSignature: string | null = null
-    let sameSignatureCount = 0
-    const MAX_SAME_CALLS = 3
-    
-    // 失败死循环检测：更长的容忍度（5次），因为 AI 可能需要几次尝试
-    let lastAnySignature: string | null = null
-    let sameAnySignatureCount = 0
-    const MAX_SAME_ANY_CALLS = 5
-    // 文案分流（2026-09）：失败死循环阈值命中时，按最近批次实际成功状态分流文案
-    // ——纯幂等读取被豁免放行到 5 次时全部成功，旧文案「一直失败」误导排障
+     * 对标 Trae：区分"成功死循环"（AI 未理解结果）和"失败死循环"（AI 无法取得正确上下文）
+     * P2-1（2026-11-01）：签名状态机抽至 lib/agent/loopGuard.ts（createLoopGuard 工厂），
+     * 本闭包持有实例；计数器语义/阈值/触发时序与原散落变量完全一致（行为零变更）。
+     * onBreak 执行终断副作用后抛 LoopGuardBreak，主循环 record 调用处 catch 转 break */
+    const loopGuard = createLoopGuard({
+      // 成功死循环第 4 次（干预质询后仍相同）/失败死循环第 5 次 → 终断文案后抛 LoopGuardBreak
+      onBreak: (reason) => {
+        if (reason === 'success-loop') {
+          toolTraceGuard({
+            guard: 'loop',
+            count: 4,
+            signatures: pendingBreakSigList,
+            message: `干预质询后仍发起相同调用（第 4 次），判定死循环，终止`,
+            level: 'error',
+          })
+          pushLoopGuardMessage(4, true, pendingBreakSigs)
+        } else {
+          toolTraceGuard({
+            guard: 'loop',
+            count: 5,
+            signatures: pendingBreakSigList,
+            message: `连续 5 次相同调用（${lastFailureLoopAllSuccess ? '全部成功，AI 未理解工具结果' : '含失败'}），判定死循环`,
+            level: 'error',  // 失败死循环比成功死循环更严重
+          })
+          // 文案修正（2026-09）：本分支统计的是「同签名重调」而非「重试失败」——
+          // 纯幂等读取（canvas_get_snapshot）被幂等豁免放行到本阈值时，5 次调用
+          // 可能全部 success:true，旧文案「反复以相同参数重试且一直失败」对用户
+          // 是误导排障方向。按最近批次实际成功状态分流出准确文案
+          pushLoopGuardMessage(5, lastFailureLoopAllSuccess, pendingBreakSigs)
+        }
+      },
+      // 成功死循环第 3 次 → 注入干预质询（第 4 次仍相同将终止）
+      onIntervene: () => {
+        toolTraceGuard({
+          guard: 'loop',
+          count: 3,
+          signatures: pendingBreakSigList,
+          message: `连续 3 次完全相同的成功调用，注入干预质询（第 4 次仍相同将终止）`,
+          level: 'warn',
+        })
+        const interventionMsg: ChatMessage = {
+          id: genId(),
+          role: 'user',
+          content: `[系统观测·干预] 你已连续 3 次发起**完全相同**的工具调用（相同工具+相同参数，结果也相同）。重复读取不会产生新信息。请在下一条回复中：①明确说明为什么需要再次执行相同调用；②基于已有的调用结果改用不同方案推进。若第 4 次仍是相同调用，任务将被自动终止。`,
+          createdAt: Date.now(),
+          status: 'done',
+          internal: true,
+        }
+        setMsgs((msgs) => [...msgs, interventionMsg])
+        debugLog('[ReAct] P1-2：签名干预质询注入（第 4 次相同调用将终止）')
+      },
+    })
+    // 本轮批次签名暂存（onBreak/onIntervene 回调读取——原内联代码直接用局部变量）
+    let pendingBreakSigs = ''
+    let pendingBreakSigList: string[] = []
+    // 失败死循环文案分流标志（lastFailureLoopAllSuccess 在 executeToolBatch 后更新）
     let lastFailureLoopAllSuccess = false
     // 变参连续读取计数（2026-09）：canvas_get_snapshot 幂等豁免后的软提醒依据
     let idempotentReadStreak = 0
@@ -2114,6 +2217,12 @@ export const useAIStore = create<AIState>()(
     // 失败原因逐条回传但 AI "原样重发"惯性打破不了——2 次即注入换路径指引，
     // 4 次终止。任一轮写入成功即清零。
     let writeFailStreak = 0
+
+    // P2-3 分层激活状态机（prompts.ts resolveLayerActivation）：主循环每轮
+    // callLLM 前消费"上轮执行的工具名"（canvas_* 续期）+"本轮用户新消息"
+    // （反向词立即退出/正向词激活）。prevLayerTools 在工具批次组装处写入——
+    // 状态机在下一轮请求组装时消费，天然形成"执行信号 → 下轮判定"的时序。
+    let prevLayerTools: string[] = []
 
     /** 空响应检测：连续 N 次迭代"无实质推理" → 注入事实信息
      * 三类无实质推理都计入：
@@ -2135,7 +2244,7 @@ export const useAIStore = create<AIState>()(
      *  仅计数 read_file/list_directory/search_codebase/search_files 这类纯探索工具；
      *  一旦出现写/改/执行类工具即清零。每段连续探索只注入一次提示（streak 断裂后重置标志） */
     let consecutiveExploreTurns = 0
-    const EXPLORE_BUDGET_THRESHOLD = 3
+    const EXPLORE_BUDGET_THRESHOLD = 5
     let exploreWarningSent = false
 
     /** 解析失败回传预算（w1-6）：FC arguments 非法 JSON / 文本标签提取失败时，
@@ -2178,9 +2287,9 @@ export const useAIStore = create<AIState>()(
     })
 
     /** 批量执行工具调用（保守拆分：从 send 巨函数提取，不改变行为）
-     * 闭包捕获 streamMode / setMsgs / set / get / getPlan / updatePlanStream / ctrl / sameSignatureCount / lastSuccessSignature
+     * 闭包捕获 streamMode / setMsgs / set / get / getPlan / updatePlanStream / ctrl / loopGuard（P2-1 签名熔断实例）
      * 覆盖：步骤创建 → 中止检查 → 计划标记 → 终端展示 → 并行执行 → 状态更新 → 文件树刷新 → 结果消息
-     * sig 传入用于死循环签名更新；中止时返回 aborted=true 由调用方 break 主循环 */
+     * sig 传入用于死循环签名更新（loopGuard.reportSuccess）；中止时返回 aborted=true 由调用方 break 主循环 */
     async function executeToolBatch(
       toolCallsToExecute: Array<ToolCall & { fcId?: string }>,
       assistantId: string,
@@ -2333,6 +2442,18 @@ export const useAIStore = create<AIState>()(
         }
       }
 
+      /* C1 徽标泄漏修复（2026-11-03 转圈 bug）：setNodeGenerating(true) 之后
+       * 的任何异常路径（用户停止 → ctrl.abort 使 executeOne/流抛错、流超时、
+       * 工具批次抛错上抛）此前直接跳过下方清理段——generating=true 的节点
+       * 永久卡「生成中」边框呼吸 + 内容区不读盘（NodeFrame generating 分支
+       * 优先级高于读盘），重启前无解。清理必须放 finally：正常/中止/异常三路
+       * 全部到达，徽标零泄漏。
+       * results 声明在 try 外（初始 null）：finally 需读取判空区分「批次已跑完」
+       * 与「中止/异常提前抛出」；两赋值分支后紧跟非空断言收敛类型。 */
+      type ExecResult = Awaited<ReturnType<typeof executeOne>>
+      let results: ExecResult[] | null = null
+      try {
+
       // 工具执行调度（第四十一轮）：浏览器工具串行保序，其余照旧并行。
       // browser_* 共享同一 webview 页面资源——并行注入脚本会互相踩踏（上一个动作的
       // probeAfter 稳定性采样与下一个动作的事件注入交错执行，结果全乱；实测模型并行
@@ -2356,13 +2477,12 @@ export const useAIStore = create<AIState>()(
       ])
       const isBrowserTool = (tc: ToolCall) => tc.tool.startsWith('browser_')
       const isMutatingTool = (tc: ToolCall) => MUTATING_FILE_TOOLS.has(tc.tool)
-      let results: ExecResult[]
       if (toolCallsToExecute.some((tc) => isBrowserTool(tc) || isMutatingTool(tc))) {
         results = new Array(toolCallsToExecute.length)
         const runChain = async (predicate: (tc: ToolCall) => boolean): Promise<void> => {
           for (let i = 0; i < toolCallsToExecute.length; i++) {
             if (predicate(toolCallsToExecute[i])) {
-              results[i] = await execOne(toolCallsToExecute[i])
+              results![i] = await execOne(toolCallsToExecute[i])
             }
           }
         }
@@ -2379,7 +2499,7 @@ export const useAIStore = create<AIState>()(
             chainedIdx.has(i)
               ? null
               : execOne(tc).then((r) => {
-                  results[i] = r
+                  results![i] = r
                 }),
           )
           .filter((p): p is Promise<void> => p !== null)
@@ -2387,43 +2507,13 @@ export const useAIStore = create<AIState>()(
       } else {
         results = await Promise.all(toolCallsToExecute.map(execOne))
       }
+      // 类型收敛（try/finally 配套）：results 声明为可空是给 finally 判中止路径用的
+      // （Promise.all 抛错时仍未赋值）；此处两分支均已赋值，断言收敛回非空类型，
+      // 下方 15+ 处消费点免逐处判空。运行时不可达，纯类型层。
+      if (!results) throw new Error('unreachable: results 未赋值')
 
-      // C1 完成链路：等所有流式播放收尾（executeOne 已落盘，逐字视觉跟上后）
-      // → 结束流式态 → 统一清 generating 徽标（徽标淡出时内容恰好完整，四联动之一）
-      if (artifactStreams.size > 0) {
-        await Promise.allSettled(Array.from(artifactStreams.values()))
-        const board = useBoardStore.getState()
-        artifactStreams.forEach((_p, nodeId) => board.endNodeStream(nodeId))
-      }
-
-      // 失败制品节点清理：桥接在执行前预先开节点，若工具失败且文件未落盘
-      // （Schema 拒绝、路径非法、中止等），该节点是废壳——NodeEditorEmbed 读盘
-      // 必然「文件不存在」报错。查盘确认后移除；文件在磁盘上则保留节点显示现内容
-      if (artifactNodeIds.size > 0) {
-        const st = useAppStore.getState()
-        const rootPath = st.project?.rootPath
-        const desktopAPI = (window as unknown as {
-          desktopAPI?: { exists: (root: string, p: string) => Promise<boolean> }
-        }).desktopAPI
-        for (let i = 0; i < results.length; i++) {
-          if (results[i].success) continue
-          const rec = artifactNodeIds.get(stepIds[i])
-          if (!rec) continue
-          let onDisk = false
-          if (desktopAPI && rootPath) {
-            try {
-              onDisk = await desktopAPI.exists(rootPath, rec.path)
-            } catch {
-              // 查盘失败按不存在处理：无法确认落盘的废壳宁可移除
-            }
-          }
-          if (!onDisk) {
-            artifactNodeIds.delete(stepIds[i])
-            useBoardStore.getState().removeNodesByPath(rec.path)
-          }
-        }
-      }
-      artifactNodeIds.forEach((rec) => useBoardStore.getState().setNodeGenerating(rec.nodeId, false))
+      // C1 完成链路：流收尾/废壳清理/清徽标已上移至本函数 finally 段（2026-11-03
+      // 转圈 bug 修复）——正常/中止/异常三路全部到达，徽标零泄漏。
 
       // P3A（gap-roadmap）：批次含文件写入工具且执行完成后打 checkpoint——
       // 工具批次边界 = 步骤级回溯锚点（对标 Windsurf/Cursor 步骤 checkpoint）。
@@ -2439,6 +2529,7 @@ export const useAIStore = create<AIState>()(
           captureCheckpoint(
             'tool-batch',
             `写入 ${succeededWrites.length} 个文件（${[...new Set(succeededWrites)].join('、')}）`,
+            sendRoundId,
           )
         } catch { /* checkpoint 失败不阻塞主流程 */ }
 
@@ -2543,9 +2634,9 @@ export const useAIStore = create<AIState>()(
       // 不做失败收敛——决策权交给 AI，MAX_ITERATIONS 兜底
       if (anyFailed) {
         // 失败时清空成功调用计数器（允许 AI 重试同一调用）
-        sameSignatureCount = 0
-        // 但保留 sameAnySignatureCount 用于"失败死循环"检测
-        // 如果 AI 反复尝试相同调用（含失败），sameAnySignatureCount 会在主循环中累加
+        // 但保留失败计数用于"失败死循环"检测
+        // P2-1：经 loopGuard 实例（lib/agent/loopGuard.ts），语义不变
+        loopGuard.reportFailure()
 
         // P2-B 写入类失败 streak（2026-09）：同签名死循环闸（阈值5）对"每次换
         // 个节点试"的失败重试不敏感（参数各异永不命中）——150 万事故中 6 节点
@@ -2597,8 +2688,8 @@ export const useAIStore = create<AIState>()(
           }
         }
       } else {
-        // 成功时更新签名用于重复检测
-        lastSuccessSignature = sig
+        // 成功时更新签名用于重复检测（P2-1：经 loopGuard 实例）
+        loopGuard.reportSuccess(sig)
         // 成功调用后重置"任何调用"计数（成功通常意味着 AI 获得了有用信息）
         // 注：不自动标记 done——todo_write 工具是唯一写入者（对标 Trae）
         if (toolCallsToExecute.some((tc) => ['canvas_update_node', 'canvas_batch_update', 'canvas_add_node', 'canvas_add_nodes'].includes(tc.tool))) {
@@ -2627,29 +2718,19 @@ export const useAIStore = create<AIState>()(
       }
 
       // 添加所有工具执行结果消息（发给 AI，UI 不展示 — 对标 Trae：工具结果只对 AI 可见）
+      // P0-2：仅 FC 路径（role=tool + fcToolCallId 关联 assistant 的 tool_calls）
       for (let i = 0; i < results.length; i++) {
         const result = results[i]
         const tc = toolCallsToExecute[i]
-        const toolResultMsg: ChatMessage = tc.fcId
-          ? {
-              // FC 模式：role=tool，content 不含 <tool_results> 外层包裹
-              id: genId(),
-              role: 'tool',
-              content: formatToolResultsForFC([result]),
-              createdAt: Date.now(),
-              status: 'done',
-              fcToolCallId: tc.fcId,
-              internal: true,
-            }
-          : {
-              // 文本模式：role=user，content 含 <tool_results> 包裹（文本协议）
-              id: genId(),
-              role: 'user',
-              content: formatToolResults([result]),
-              createdAt: Date.now(),
-              status: 'done',
-              internal: true,
-            }
+        const toolResultMsg: ChatMessage = {
+          id: genId(),
+          role: 'tool',
+          content: formatToolResultsForFC([result]),
+          createdAt: Date.now(),
+          status: 'done',
+          fcToolCallId: tc.fcId,
+          internal: true,
+        }
         setMsgs((msgs) => [...msgs, toolResultMsg])
       }
 
@@ -2662,11 +2743,54 @@ export const useAIStore = create<AIState>()(
       const successCalls = results.filter((r) => r.success).length
 
       return { aborted: false, validationFailCount, totalCalls: results.length, successCalls }
+      } finally {
+        /* C1 徽标零泄漏（与 try 同批修复）：以下清理此前只在"正常跑完"路径执行——
+         * 中止/超时/异常上抛直接跳过，generating 徽标永久卡死（重启前无解）。
+         * finally 保证三路全达：流收尾→endNodeStream→失败废壳查盘清理→清徽标。
+         * 中止场景 results 仍为 null，此时只做徽标复位不查废壳
+         * （查盘逻辑依赖 results，中止批次节点留观——文件若未落盘由用户手删）。 */
+        if (artifactStreams.size > 0) {
+          await Promise.allSettled(Array.from(artifactStreams.values()))
+          const board = useBoardStore.getState()
+          artifactStreams.forEach((_p, nodeId) => board.endNodeStream(nodeId))
+        }
+        // results !== null：两分支赋值路径覆盖；中止/异常提前抛出时仍为 null（只复位徽标不查废壳）。
+        // 槽位判空：串行链 new Array(n) 中途抛错时部分槽位为 undefined（该工具未跑完），
+        // 按"不确认成功"处理——查盘存在则留观，不存在则移除废壳。
+        if (artifactNodeIds.size > 0 && results !== null) {
+          try {
+            const st = useAppStore.getState()
+            const rootPath = st.project?.rootPath
+            const desktopAPI = (window as unknown as {
+              desktopAPI?: { exists: (root: string, p: string) => Promise<boolean> }
+            }).desktopAPI
+            for (let i = 0; i < results.length; i++) {
+              if (results[i]?.success) continue
+              const rec = artifactNodeIds.get(stepIds[i])
+              if (!rec) continue
+              let onDisk = false
+              if (desktopAPI && rootPath) {
+                try {
+                  onDisk = await desktopAPI.exists(rootPath, rec.path)
+                } catch {
+                  // 查盘失败按不存在处理：无法确认落盘的废壳宁可移除
+                }
+              }
+              if (!onDisk) {
+                artifactNodeIds.delete(stepIds[i])
+                useBoardStore.getState().removeNodesByPath(rec.path)
+              }
+            }
+          } catch { /* 清理失败不阻塞：最坏退化回徽标复位 */ }
+        }
+        artifactNodeIds.forEach((rec) => useBoardStore.getState().setNodeGenerating(rec.nodeId, false))
+      }
     }
 
-    /** 检查 token 预算与空响应（保守拆分：从 send 巨函数提取，不改变行为）
-     * 闭包捕获 totalTokensConsumed / budgetWarningSent / consecutiveEmptyResponseCount / MAX_TOTAL_TOKEN_BUDGET / EMPTY_RESPONSE_THRESHOLD
-     * 返回 true 表示预算耗尽需 break 主循环；空响应计数与预算告警在内部更新 */
+    /** 空响应检测（C2 预算体系退役后仅保留此段，20261102 PRD §5）：
+     * token 预算线/审批卡已删除——对齐竞品（Claude Code 窗口制/Cline 美元制/余额制），
+     * 唯一硬边界=服务端余额（扣费失败终止已有）+ 签名熔断（死循环守卫已有）。
+     * 返回 true 表示需 break 主循环（当前恒 false——空响应是软注入不 break） */
     function checkBudgetAndLoops(
       fullContent: string,
       streamThinking: string,
@@ -2723,41 +2847,355 @@ export const useAIStore = create<AIState>()(
         consecutiveEmptyResponseCount = 0
       }
 
-      // token 预算检查：对标 Trae 的预算控制机制
-      // 80% 预算时注入提醒（让 AI 主动收尾），100% 时强制结束
-      if (totalTokensConsumed >= MAX_TOTAL_TOKEN_BUDGET) {
-        debugLog('[ReAct] token 预算耗尽，强制结束循环')
-        if (lastAssistant) {
-          setMsgs((msgs) =>
-            msgs.map((m) =>
-              m.id === lastAssistant.id
-                ? {
-                  ...m,
-                  content: m.content + '\n\n（Token 预算已耗尽，当前任务自动结束。如任务未完成，可开启新对话继续。）',
-                }
-                : m,
-            )
-          )
-        }
-        return true
-      }
-      if (!budgetWarningSent && totalTokensConsumed >= MAX_TOTAL_TOKEN_BUDGET * 0.8) {
-        budgetWarningSent = true
-        const budgetMsg: ChatMessage = {
-          id: genId(),
-          role: 'user',
-          content: `[事实] Token 预算已使用 ${Math.round(totalTokensConsumed / MAX_TOTAL_TOKEN_BUDGET * 100)}%，剩余约 ${MAX_TOTAL_TOKEN_BUDGET - totalTokensConsumed} tokens。如任务接近完成请尽快收尾，如任务复杂请总结当前进展。`,
-          createdAt: Date.now(),
-          status: 'done',
-          internal: true,
-        }
-        setMsgs((msgs) => [...msgs, budgetMsg])
-      }
+      // C2（20261102）：预算线/审批卡/无人值守自动停整体退役——竞品的预算单位是
+      // 钱（美元/ACU）或上下文窗口占用，没有一家用"内部 token 累计估算"做用户可见
+      // 熔断线。删除后行为：长任务继续跑（成本由服务端余额约束——扣费失败终止已有、
+      // 低位提醒一行）；死循环由签名熔断拦（3 次干预 4 次断，不变）。
       return false
     }
 
-    /** 调用后端 LLM 接口，流式接收回复，返回完整文本 + 结构化工具调用 + 当前 assistant 消息 ID */
+    /** 直连链路的 LLM 调用（BYOK）：主进程直发用户 base_url，事件流与后端 SSE 同构。
+     *  与 callLLM 后端分支的差异点：
+     *  ① 注入链在客户端拼接（platform-config 素材：平台提示词/白名单/rules——
+     *     后端不再有转发环节可做注入，素材由后端下发、这里组装）；
+     *  ② 历史不经后端保存，流终时 direct-report 上报（失败静默——不阻断对话）；
+     *  ③ 无计费/无 KeyPool（用户自己的 Key）；无 402 处理。
+     *  流式状态机（rAF 节流/工具进度/截断检测/中止语义）与后端分支逐字复用同一套。 */
+    async function callLLMDirect(msgs: LLMMessage[], save: boolean, _skipUserSave: boolean, forcedTool?: string | null): Promise<{ content: string; toolCalls: StructuredToolCall[] | null; thinking: string; assistantId: string; usage: { prompt_tokens: number; completion_tokens: number; cached_tokens?: number } | null }> {
+      streamTimedOut = false
+      const assistantId = genId()
+      setMsgs((msgs) => [
+        ...msgs,
+        { id: assistantId, role: 'assistant', content: '', createdAt: Date.now(), status: 'streaming' } as ChatMessage,
+      ])
+
+      // —— 注入链（客户端拼接）：平台底色提示词 → Agent 人设 → rules → workflow ——
+      // 与后端 chat_stream 注入顺序一致（agent 前缀 → 平台底色 → rules → workflow 追加）
+      const activeAgent = options?.agentId != null
+        ? useAgentStore.getState().agents.find((a) => a.id === options.agentId)
+        : undefined
+      const platformCtx = await fetchPlatformChatContext(
+        useAppStore.getState().project?.rootPath ?? null,
+      )
+      // 白名单过滤：平台 enabledTools → Agent enabledTools（MCP 工具由 Agent allowed_mcp 管，
+      // 后端语义：mcp__ 前缀不受平台白名单限制）
+      const mcpAllow = activeAgent?.allowed_mcp ?? null
+      const mcpTools = (await loadMcpToolSchemas()).filter((s) => {
+        if (mcpAllow == null) return true
+        const rest = s.function.name.slice(5)
+        const serverName = rest.slice(0, rest.indexOf('__'))
+        return mcpAllow.includes(serverName)
+      })
+      let roundTools = [
+        ...getToolsSchema('canvas'),
+        ...mcpTools.map((s) => s as never),
+      ]
+      const roundToolNames = new Set(roundTools.map((t) => (t as { function: { name: string } }).function.name))
+      if (platformCtx.enabledTools) {
+        const kept = roundTools.filter((t) => {
+          const name = (t as { function: { name: string } }).function.name
+          return platformCtx.enabledTools!.includes(name) || name.startsWith('mcp__')
+        })
+        roundTools = kept
+      }
+      if (activeAgent && Array.isArray(activeAgent.enabled_tools)) {
+        const agentTools = new Set(activeAgent.enabled_tools)
+        roundTools = roundTools.filter((t) => {
+          const name = (t as { function: { name: string } }).function.name
+          if (name.startsWith('mcp__')) {
+            if (mcpAllow == null || mcpAllow.length === 0) return true
+            const parts = name.split('__')
+            return parts.length >= 2 && mcpAllow.includes(parts[1])
+          }
+          return agentTools.size === 0 || agentTools.has(name)
+        })
+      }
+      // 系统提示词拼接：Agent 人设块 + 平台底色 + 规则 → 前置到 messages（与后端注入等价）
+      // buildSystemContent 已产出前端 system（含 L1/L2 分层与画板 GATE），后端注入的
+      // 平台底色在其前面（_inject_agent_system_prompt + _inject_mode_system_prompt 语义）
+      const injectBlocks: string[] = []
+      if (activeAgent?.system_prompt) {
+        injectBlocks.push(`【Agent: ${activeAgent.name}】\n${activeAgent.system_prompt}`)
+      }
+      if (platformCtx.systemPrompt) injectBlocks.push(platformCtx.systemPrompt)
+      if (platformCtx.rulesText) injectBlocks.push(platformCtx.rulesText)
+      const directMessages: Array<Record<string, unknown>> = []
+      if (injectBlocks.length > 0) {
+        // 注入块替换/前置第一条 system（buildSystemContent 首条恒为 system）
+        const first = msgs[0]
+        if (first && first.role === 'system') {
+          directMessages.push({ role: 'system', content: [...injectBlocks, first.content].filter(Boolean).join('\n\n---\n\n') })
+          directMessages.push(...msgs.slice(1).map(serializeDirectMessage))
+        } else {
+          directMessages.push({ role: 'system', content: injectBlocks.join('\n\n---\n\n') })
+          directMessages.push(...msgs.map(serializeDirectMessage))
+        }
+      } else {
+        directMessages.push(...msgs.map(serializeDirectMessage))
+      }
+      // OpenAI messages 序列化（与后端 _serialize_openai_messages 同构防御：
+      // 非法 arguments→{}；images 升级为多模态 parts；tool_calls 透传）
+      function serializeDirectMessage(m: LLMMessage): Record<string, unknown> {
+        const out: Record<string, unknown> = { role: m.role, content: m.content ?? '' }
+        const anyM = m as ChatMessage & { images?: string[]; tool_calls?: unknown[]; tool_call_id?: string }
+        if (anyM.images && anyM.images.length > 0) {
+          out.content = [
+            { type: 'text', text: m.content ?? '' },
+            ...anyM.images.map((img) => ({ type: 'image_url', image_url: { url: img } })),
+          ]
+        }
+        if (anyM.tool_calls && Array.isArray(anyM.tool_calls)) {
+          out.tool_calls = anyM.tool_calls
+        }
+        if (m.role === 'tool' && anyM.tool_call_id) {
+          out.tool_call_id = anyM.tool_call_id
+        }
+        return out
+      }
+
+      // —— 流式状态机（与后端分支同构——rAF 节流 + handleStreamChunk 语义） ——
+      let fullContent = ''
+      let fullThinking = ''
+      let structuredToolCalls: StructuredToolCall[] | null = null
+      let streamUsage: { prompt_tokens: number; completion_tokens: number; cached_tokens?: number } | null = null
+      let streamFinishReason: string | null = null
+
+      let rafId: number | null = null
+      let contentDirty = false
+      let thinkingDirty = false
+      const flushStreamUpdate = (): void => {
+        if (rafId !== null) return
+        rafId = requestAnimationFrame(() => {
+          rafId = null
+          if (!contentDirty && !thinkingDirty) return
+          const snapContent = contentDirty ? fullContent : undefined
+          const snapThinking = thinkingDirty ? fullThinking : undefined
+          contentDirty = false
+          thinkingDirty = false
+          setMsgs((msgs) =>
+            msgs.map((m) =>
+              m.id === assistantId
+                ? {
+                  ...m,
+                  ...(snapContent !== undefined ? { content: snapContent } : {}),
+                  ...(snapThinking !== undefined ? { thinking: snapThinking } : {}),
+                }
+                : m,
+            ),
+          )
+        })
+      }
+      const cancelFlush = (): void => {
+        if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null }
+        contentDirty = false
+        thinkingDirty = false
+      }
+
+      const handleDirectEvent = (json: Record<string, unknown>): void => {
+        if (json.error) throw new Error(String(json.error))
+        if (json.content && typeof json.content === 'string') {
+          fullContent += json.content
+          contentDirty = true
+        }
+        if (json.thinking && typeof json.thinking === 'string') {
+          fullThinking += json.thinking
+          thinkingDirty = true
+        }
+        if (contentDirty || thinkingDirty) flushStreamUpdate()
+        const tp = json.tool_progress as { tool?: string; name?: string; args_len?: number } | undefined
+        if (tp) {
+          setMsgs((msgs) => msgs.map((m) => m.id === assistantId
+            ? { ...m, toolProgress: { tool: tp.tool ?? tp.name ?? '', argsLen: tp.args_len } }
+            : m))
+        }
+        const tcs = json.tool_calls as Array<{ id: string; function: { name: string; arguments: string } }> | undefined
+        if (tcs) {
+          structuredToolCalls = tcs.map((tc) => ({
+            ...tc,
+            type: 'function',
+            id: tc.id || `call_${genId()}`,
+          }))
+        }
+        if (json.done) {
+          cancelFlush()
+          const usage = json.usage as { prompt_tokens?: number; completion_tokens?: number; cached_tokens?: number } | undefined
+          if (usage && typeof usage.prompt_tokens === 'number') {
+            streamUsage = {
+              prompt_tokens: usage.prompt_tokens,
+              completion_tokens: usage.completion_tokens ?? 0,
+              ...(typeof usage.cached_tokens === 'number' && usage.cached_tokens > 0 ? { cached_tokens: usage.cached_tokens } : {}),
+            }
+          }
+          if (typeof json.finish_reason === 'string') streamFinishReason = json.finish_reason
+          setMsgs((msgs) =>
+            msgs.map((m) =>
+              m.id === assistantId
+                ? {
+                  ...m,
+                  content: fullContent,
+                  status: 'done' as const,
+                  toolProgress: undefined,
+                  ...(streamUsage ? { lastUsage: streamUsage } : {}),
+                  ...(structuredToolCalls ? { fcToolCalls: structuredToolCalls } : {}),
+                }
+                : m,
+            ),
+            isBg() ? {} : { totalTokens: get().totalTokens + estimateTokens(fullContent) },
+          )
+        }
+      }
+
+      // 流超时守卫：120s 无事件中止（每个事件重置；与后端分支 resetStreamTimer 同语义）
+      let streamTimer: ReturnType<typeof setTimeout> | null = null
+      const resetStreamTimer = () => {
+        if (streamTimer) clearTimeout(streamTimer)
+        streamTimer = setTimeout(() => {
+          streamTimedOut = true
+          ctrl.abort() // 走统一 abort 通道（onAbort → directHandle.abort）
+        }, 120000)
+      }
+      resetStreamTimer()
+      const wrappedOnEvent = (data: Record<string, unknown>) => {
+        resetStreamTimer()
+        handleDirectEvent(data)
+      }
+
+      // 停止按钮联动：外部 abort（用户点停止/超时守卫）→ 直连 abort。
+      // 注意声明顺序：directHandle 先声明（onAbort 闭包引用它），listener 后挂
+      let directHandle: ReturnType<typeof directStreamChat>
+      const onAbort = () => { directHandle?.abort() }
+      ctrl.signal.addEventListener('abort', onAbort)
+
+      directHandle = directStreamChat(
+        {
+          baseUrl: customModel!.baseUrl,
+          apiKey: customModel!.apiKey,
+          model: customModel!.model,
+          messages: directMessages,
+          temperature,
+          maxTokens: genMaxTokens,
+          tools: roundTools.length > 0 ? (roundTools as unknown as Array<Record<string, unknown>>) : null,
+          toolChoice: forcedTool && roundToolNames.has(forcedTool)
+            ? { type: 'function', function: { name: forcedTool } }
+            : null,
+          enableThinking: true,
+          convKey: streamConvId != null ? String(streamConvId) : null,
+        },
+        wrappedOnEvent,
+      )
+
+      try {
+        await directHandle.promise
+      } catch (e) {
+        cancelFlush()
+        ctrl.signal.removeEventListener('abort', onAbort)
+        const err = e as Error
+        if (err.name === 'AbortError' || ctrl.signal.aborted) {
+          // 用户主动停止/超时：保留已产出内容，标记 interrupted（与后端分支中止语义一致）
+          setMsgs((msgs) => msgs.map((m) => m.id === assistantId
+            ? { ...m, content: fullContent, status: 'interrupted' as const }
+            : m))
+        } else {
+          throw err
+        }
+        return { content: fullContent, toolCalls: structuredToolCalls, thinking: fullThinking, assistantId, usage: streamUsage }
+      } finally {
+        if (streamTimer) clearTimeout(streamTimer)
+        ctrl.signal.removeEventListener('abort', onAbort)
+        cancelFlush()
+      }
+
+      // 截断检测（与后端分支同语义）。断言：structuredToolCalls 在 wrappedOnEvent 闭包中
+      // 被赋值，TS 控制流分析不跟踪闭包变更（与后端分支同款注释）
+      const finalToolCalls = structuredToolCalls as StructuredToolCall[] | null
+      if (streamFinishReason === 'length' && fullContent) {
+        const hasToolCalls = (finalToolCalls?.length ?? 0) > 0
+        const truncNote = hasToolCalls
+          ? '\n\n⚠️ _(输出达到 token 上限被截断，本轮工具调用的参数可能不完整——请重发该批工具调用)_'
+          : '\n\n⚠️ _(输出达到 token 上限被截断，点击"继续生成"恢复)_'
+        setMsgs((msgs) => msgs.map((m) => m.id === assistantId
+          ? { ...m, content: fullContent + truncNote, status: 'interrupted' as const }
+          : m))
+      }
+
+      // —— 历史上报（后端职责：鉴权 + 收集；不计费）——
+      // 用户消息首轮上报（save 且本轮是首轮），助手回复每轮上报；失败静默
+      if (save && !isBg()) {
+        const convId = streamConvId
+        const userMsgs = msgs.filter((m) => m.role === 'user' && !(m.content ?? '').trimStart().startsWith('<volatile_context>'))
+        if (userMsgs.length > 0 && streamConvId == null) {
+          // 首轮：先上报用户消息建会话（raw 标记版优先——模板胶囊历史可辨识）
+          const raw = userMsgs[userMsgs.length - 1]
+          const reported = await reportDirectTurn({
+            conversationId: null,
+            parentMessageId: options?.branchParentMessageId != null ? Number(options.branchParentMessageId) : null,
+            role: 'user',
+            content: raw.content ?? '',
+            rawUserContent: content,
+            context: get().conversationContext,
+          })
+          if (reported?.conversationId) {
+            streamConvId = reported.conversationId
+            // 前台同步会话列表（与后端分支 conversation_id 事件同构）
+            set((s) => {
+              const newConvoId = reported.conversationId!
+              const exists = s.conversations.some((c) => c.id === newConvoId)
+              let newConversations = s.conversations
+              if (!exists && s.currentConversationId === null) {
+                newConversations = [
+                  {
+                    id: newConvoId,
+                    title: (content || '').slice(0, 20) || '新对话',
+                    model_name: null,
+                    mode: 'canvas',
+                    message_count: 1,
+                    created_at: new Date().toISOString(),
+                    updated_at: new Date().toISOString(),
+                  },
+                  ...s.conversations,
+                ]
+              }
+              return { currentConversationId: newConvoId, conversations: newConversations }
+            })
+          }
+        } else if (streamConvId != null && userMsgs.length > 0) {
+          // 后续轮次：工具结果以 user 角色进上下文，只上报本轮尾部新增（与后端 _persist_tail_tool_messages 语义近似——
+          // 简化为上报本轮新 user 尾注；历史保真度足够恢复会话）
+          const raw = userMsgs[userMsgs.length - 1]
+          await reportDirectTurn({
+            conversationId: streamConvId,
+            parentMessageId: null,
+            role: 'user',
+            content: raw.content ?? '',
+            context: get().conversationContext,
+          })
+        }
+        void convId
+        // 助手回复上报（含 thinking/usage/finish_reason）
+        await reportDirectTurn({
+          conversationId: streamConvId,
+          parentMessageId: null,
+          role: 'assistant',
+          content: fullContent,
+          thinking: fullThinking || undefined,
+          toolCalls: structuredToolCalls ?? undefined,
+          usage: streamUsage,
+          finishReason: streamFinishReason,
+        })
+      }
+
+      return { content: fullContent, toolCalls: structuredToolCalls, thinking: fullThinking, assistantId, usage: streamUsage }
+    }
+
+    /** 调用 LLM。自定义模型（BYOK）走 Electron 主进程直连（P1 2026-11-02 架构改造：
+     *  Key 不出本机、不经后端转发，竞品 Cline/Roo 同款形态）；平台模型走后端
+     *  chat/stream（鉴权+计费+KeyPool+历史保存）。两条链路产出同构事件流，
+     *  handleStreamChunk 及 ReAct 循环对来源无感知。
+     *  直连链路的后端职责：platform-config 下发注入素材 + direct-report 收集历史。 */
     async function callLLM(msgs: LLMMessage[], save: boolean, skipUserSave: boolean = false, forcedTool?: string | null): Promise<{ content: string; toolCalls: StructuredToolCall[] | null; thinking: string; assistantId: string; usage: { prompt_tokens: number; completion_tokens: number; cached_tokens?: number } | null }> {
+      if (customModel && isDesktop()) {
+        return await callLLMDirect(msgs, save, skipUserSave, forcedTool)
+      }
       // P1 修复（2026-09）：R-3 每次调用复位流超时标志（一轮对话内会多次 callLLM，
       // 上一轮的超时状态不应影响本轮判定）
       streamTimedOut = false
@@ -2789,9 +3227,23 @@ export const useAIStore = create<AIState>()(
       // ③工具白名单的正确挂点是 Agent 体系的 enabled_tools（按 Agent 配置收敛），
       // 不是在 callLLM 里静态拍核心集。token 优化的正确杠杆是轮数（append 3000/
       // 批量并行/storyboard 路由引导），不是稳定底座
+      // MCP 白名单（2026-10-30）：@Agent 对话时按其 allowed_mcp 过滤 MCP 工具
+      // （null/未设 = 全部，语义同 enabled_tools；后端 chat 流也按 allowed_mcp
+      // 二次过滤，前端过滤保证 schema 不泄露未授权工具给模型）
+      const activeAgent = options?.agentId != null
+        ? useAgentStore.getState().agents.find((a) => a.id === options.agentId)
+        : undefined
+      const mcpAllow = activeAgent?.allowed_mcp ?? null
+      const mcpTools = (await loadMcpToolSchemas()).filter((s) => {
+        if (mcpAllow == null) return true
+        // 工具名格式 mcp__{server}__{tool}
+        const rest = s.function.name.slice(5)
+        const serverName = rest.slice(0, rest.indexOf('__'))
+        return mcpAllow.includes(serverName)
+      })
       const roundTools = [
         ...getToolsSchema('canvas'),
-        ...(await loadMcpToolSchemas()).map((s) => s as never),
+        ...mcpTools.map((s) => s as never),
       ]
       const roundToolNames = new Set<string>(
         roundTools.map((t) => (t as { function: { name: string } }).function.name),
@@ -2823,6 +3275,11 @@ export const useAIStore = create<AIState>()(
               : {}),
             messages: msgs,
             conversation_id: streamConvId,
+            // P1-4 消息树：分支锚点（regenerate/edit 建分支时传被替换消息的父 id；
+            // 普通追加不传——服务端默认取 active_leaf_id 线性延伸）
+            ...(options?.branchParentMessageId != null
+              ? { parent_message_id: options.branchParentMessageId }
+              : {}),
             temperature,
             save,
             // ReAct 循环后续轮次跳过用户消息保存（已在第一轮保存用户问题，避免重复）
@@ -3037,9 +3494,12 @@ export const useAIStore = create<AIState>()(
             const usageAny = json.usage as {
               prompt_tokens: number
               completion_tokens?: number
+              cached_tokens?: number
               prompt_tokens_details?: { cached_tokens?: number }
             }
-            const cachedRaw = usageAny.prompt_tokens_details?.cached_tokens
+            // 20261102 A2：服务端 done 事件已透传顶层 cached_tokens（三协议统一映射）；
+            // prompt_tokens_details 分支保留兼容（历史服务端/网关直连场景）
+            const cachedRaw = usageAny.cached_tokens ?? usageAny.prompt_tokens_details?.cached_tokens
             streamUsage = {
               prompt_tokens: usageAny.prompt_tokens,
               completion_tokens: usageAny.completion_tokens ?? 0,
@@ -3158,16 +3618,6 @@ export const useAIStore = create<AIState>()(
       // 每轮对话重置 search_codebase 使用标志（用于引导 AI 从盲读转向搜索优先）
       resetSearchCodebaseFlag()
 
-      // P3B（gap-roadmap）：隔离执行——git 仓库 + 桌面端时为本任务创建 worktree，
-      // resolveSlot 查隔离注册表把文件工具路由到隔离目录；失败静默降级共享目录
-      if (options?.isolate) {
-        try {
-          const wt = await import('@/lib/worktree')
-          const isolated = await wt.createIsolatedHandle(streamTaskId ?? 'top')
-          if (isolated) wt.registerIsolatedHandle(streamTaskId ?? 'top', isolated.handle)
-        } catch { /* 隔离创建失败：降级共享目录执行 */ }
-      }
-
       for (let iteration = 0; iteration < MAX_ITERATIONS; iteration++) {
         // 用户中止信号检查
         if (ctrl.signal.aborted) {
@@ -3194,26 +3644,95 @@ export const useAIStore = create<AIState>()(
         }
 
         // 构建消息数组（滑动窗口管理上下文长度）
-        // 优化2：稳定系统提示作为第一条 system 消息（可缓存），动态上下文作为第二条 system 消息
-        // 这样 OpenAI/Anthropic 的 prompt caching 能复用稳定部分的预填充结果
-        // context 每轮重建：纳入迭代中新读的文件（见 send 开头 buildContextFresh 注释）
+        // P0-1 缓存断点链（2026-11-01）：请求组装顺序改为——
+        //   [system 主提示词] [system 稳定上下文(缓存)] [历史消息…] [<易变上下文+本轮消息>(尾部)]
+        // 稳定上下文 = buildStableContext()（项目/树/AGENTS.md/首轮清单，缓存固化）；
+        // 易变上下文 = buildContextFresh()（日期/活动文件/已读清单/画板索引，每轮变化）
+        // 移入消息流尾部（最后一条 user 消息前置 <volatile_context> 块）——
+        // 旧方案第二条 system 每轮变化会打断缓存前缀，整段历史每轮全价重发。
         // P0 auto-compact：带 collector 构建——若三级压缩将丢弃中间消息，异步生成 LLM 结构化摘要
         // 并写入 contextGuard.compactSummaryCache，随后重建 messages 注入摘要（替代"已省略 N 条"机械占位符）。
         // 摘要失败静默降级（占位符兜底）；coveredMsgCount 防止无新消息时重复调用
         const compactCollector: { dropped: LLMMessage[] } = { dropped: [] }
         const msgsSnapshot = getMsgs()
+        // P2-3 分层激活状态机（每轮请求组装前执行一次）：
+        // 消费上轮工具执行信号（prevLayerTools 含 canvas_* → 窗口续期）+
+        // 本轮用户新消息（反向词退出/正向词激活）→ 结果写回 contextGuard.layerActivation，
+        // buildSystemContent（下方每次调用）按结果渲染 L2/L3 注入。
+        // PRD §10.4 缓存判定：关键词扫描在本函数内执行（3000 字上限已截断），
+        // buildSystemContent 的多次重建（压缩重建/抢救重建）直接读状态不再重扫。
+        const layerResult = resolveLayerActivation({
+          prev: contextGuard.layerActivation,
+          iteration,
+          taskText: contextGuard.layeredTriggerText,
+          newUserContent: newUserContentForLayers,
+          executedTools: prevLayerTools,
+          videoNodeTouched: contextGuard.videoNodeTouched,
+        })
+        // videoNodeTouched 一次性消费：它是"首轮用户没提视频但 AI 中途铺 video 分镜"的
+        // L3 兜底激活信号。消费后置 false——否则粘性标志会在每次窗口过期后立刻重激活
+        // L3，退出条件失效。后续存活交给 canvas_* 续期（建 video 节点本身就是 canvas 调用）
+        contextGuard.videoNodeTouched = false
+        const layerChanged =
+          layerResult.baseActive !== (contextGuard.layerActivation.baseActiveUntil !== null)
+          || layerResult.storyActive !== (contextGuard.layerActivation.storyActiveUntil !== null)
+          || layerResult.directorActive !== (contextGuard.layerActivation.directorActiveUntil !== null)
+        if (layerChanged) {
+          debugLog(`[ReAct] P2-3 分层激活：L1=${layerResult.baseActive ? '注入' : '退出'} L2=${layerResult.storyActive ? '注入' : '退出'} L3=${layerResult.directorActive ? '注入' : '退出'}（iteration=${iteration}）`)
+        }
+        contextGuard.layerActivation = layerResult.next
+        // 本轮工具名消费后清空（下轮写入新批次——首轮为空数组，纯初始化判定）
+        prevLayerTools = []
+        const stableCtx = await buildStableContext()
         const freshContext = await buildContextFresh(iteration)
-        let messages = buildLLMMessages(msgsSnapshot, buildSystemContent(), MAX_CONTEXT_TOKENS, freshContext, { collector: compactCollector, silent: true })
+        // P2-1：压缩会话环境注入（原 compression.ts 内 getState() 读取，行为零变更）——
+        // chatMode（TAIL_KEEP 窗口）/convId（缓存归属）/isPathPinned（工作集钉住）/
+        // expandTemplate（{{tpl:id}} 模板展开）/onCompacted（压缩 toast）/
+        // buildReinjection（压缩后重注入包）
+        const compressionEnv = {
+          chatMode: get().chatMode,
+          convId: get().currentConversationId,
+          isPathPinned: (path: string) => useAIStore.getState().isPathPinned(path),
+          // 20261102 B1：read_file veryOld 老化摘要带已读区间锚（segments 数据源）
+          readIntervalsOf: (path: string) => useAIStore.getState().conversationContext.files[path]?.segments ?? null,
+          expandTemplate: (content: string) => expandTemplateTags(content, useAgentStore.getState().agentTemplates),
+          onCompacted: (droppedCount: number) => {
+            useAIStore.setState({ contextCompacted: { droppedCount, timestamp: Date.now() } })
+          },
+          buildReinjection: () => buildCompactReinjection(5),
+        }
+        let messages = buildLLMMessages(msgsSnapshot, buildSystemContent(), MAX_CONTEXT_TOKENS, freshContext, { collector: compactCollector, silent: true, stableContext: stableCtx }, compressionEnv)
+        // P1-1 清理前抢救（2026-11-01）：buildLLMMessages 暂存了 pendingDrop 且本轮
+        // 跳过了丢弃——注入抢救指令（对标 Anthropic Memory Tool 清理前抢救），
+        // AI 在下一条回复中记录仍需引用的关键事实；本条回复会留在 TAIL 窗口内，
+        // 下一轮丢弃时这些事实随之保留。消耗一次抢救额度（每会话上限 2 次）。
+        const pendingDrop = contextGuard.pendingDrop
+        if (pendingDrop && pendingDrop.convId === get().currentConversationId) {
+          contextGuard.pendingDrop = null
+          contextGuard.salvageUsed++
+          const salvageMsg: ChatMessage = {
+            id: genId(),
+            role: 'user',
+            content: `[上下文清理预告] 以下早期内容（约 ${pendingDrop.messageCount} 条消息）即将从你的上下文中清理：${pendingDrop.signatures.map((s) => `\n  - ${s}`).join('')}\n请把其中你**仍需引用的关键事实**（已确定的决策、关键参数值、文件路径与行号、设定名称）用简洁条目记录到你的下一条回复中——下一条回复会被保留，这些事实随后仍可用。不要重新执行任何工具调用，直接输出抢救记录即可。`,
+            createdAt: Date.now(),
+            status: 'done',
+            internal: true,
+          }
+          setMsgs((msgs) => [...msgs, salvageMsg])
+          debugLog(`[ReAct] P1-1 清理前抢救 #${contextGuard.salvageUsed}：注入抢救指令（${pendingDrop.messageCount} 条即将清理）`)
+          // 抢救指令已入消息流，重建本轮请求（新消息必须进本轮上下文 AI 才能看到）
+          messages = buildLLMMessages(getMsgs(), buildSystemContent(), MAX_CONTEXT_TOKENS, freshContext, { silent: true, stableContext: stableCtx }, compressionEnv)
+        }
         if (compactCollector.dropped.length > 0) {
           const convIdForCompact = get().currentConversationId
           const coveredMsgCount = contextGuard.compactSummaryCache?.convId === convIdForCompact ? contextGuard.compactSummaryCache.coveredMsgCount : 0
           if (msgsSnapshot.length > coveredMsgCount) {
             debugLog(`[ReAct] P0 auto-compact：${compactCollector.dropped.length} 条消息将被丢弃，生成 LLM 结构化摘要`)
-            const summary = await summarizeDroppedMessages(compactCollector.dropped)
+            const summary = await summarizeDroppedMessages(compactCollector.dropped, convIdForCompact, callLLMLightweight)
             if (summary) {
               contextGuard.compactSummaryCache = { convId: convIdForCompact, summary, coveredMsgCount: msgsSnapshot.length, generatedAt: Date.now() }
               // 摘要就绪后重建（本次构建会读到新 cache，注入 LLM 摘要；silent 防 toast 双发——下方统一发）
-              messages = buildLLMMessages(msgsSnapshot, buildSystemContent(), MAX_CONTEXT_TOKENS, freshContext, { silent: true })
+              messages = buildLLMMessages(msgsSnapshot, buildSystemContent(), MAX_CONTEXT_TOKENS, freshContext, { silent: true, stableContext: stableCtx }, compressionEnv)
             } else {
               debugLog('[ReAct] P0 auto-compact：摘要生成失败，降级为机械占位符')
             }
@@ -3270,12 +3789,48 @@ export const useAIStore = create<AIState>()(
         // 挤到估算，改成判 streamUsage 后 0+0 也被采信，21 轮全程预算 0）
         const realTokens = streamUsage ? streamUsage.prompt_tokens + streamUsage.completion_tokens : 0
         const estTokens = messages.reduce((sum, m) => sum + estimateMessageTokens(m), 0) + estimateTokens(fullContent)
+        // P3 消耗归因（PRD §11.3）：estTokens 按消息角色分四类——base（system 消息：
+        // 主提示词+稳定上下文）/ history（user/assistant）/ toolResults（tool）；
+        // summaries 独立通道（lastSummaryUsage，L3506 单独累入 totalTokensConsumed——
+        // realTokens 分摊时必须剔除，防双重计入）。realTokens>0 无法逐消息分解，
+        // 按三类 est 占比分摊（总量与计费仍对齐）
+        const estBd: TokenUsageBreakdown = { base: 0, history: 0, toolResults: 0, summaries: contextGuard.lastSummaryUsage, cached: 0 }
+        for (const m of messages) {
+          const t = estimateMessageTokens(m)
+          if (m.role === 'system') estBd.base += t
+          else if (m.role === 'tool') estBd.toolResults += t
+          else estBd.history += t
+        }
+        const roundBd: TokenUsageBreakdown = realTokens > 0
+          ? {
+              base: Math.round(realTokens * estBd.base / Math.max(1, estBd.base + estBd.history + estBd.toolResults)),
+              history: Math.round(realTokens * estBd.history / Math.max(1, estBd.base + estBd.history + estBd.toolResults)),
+              toolResults: Math.round(realTokens * estBd.toolResults / Math.max(1, estBd.base + estBd.history + estBd.toolResults)),
+              summaries: estBd.summaries,
+              cached: 0,
+            }
+          : estBd
+        const prevBd = useAIStore.getState().usageBreakdown
+        useAIStore.setState({ usageBreakdown: {
+          base: prevBd.base + roundBd.base,
+          history: prevBd.history + roundBd.history,
+          toolResults: prevBd.toolResults + roundBd.toolResults,
+          summaries: prevBd.summaries + roundBd.summaries,
+          // 20261102 A4：缓存命中独立累计（streamUsage.cached_tokens，服务端 A2 透传）。
+          // cached 是 input 的抵扣项而非独立消耗类，不参与 realTokens 分摊——单独加
+          cached: prevBd.cached + (streamUsage?.cached_tokens ?? 0),
+        } })
         if (realTokens > 0) {
           totalTokensConsumed += realTokens
         } else {
           totalTokensConsumed += estTokens
         }
-        debugLog(`[ReAct] token 预算: ${totalTokensConsumed}/${MAX_TOTAL_TOKEN_BUDGET} (${Math.round(totalTokensConsumed / MAX_TOTAL_TOKEN_BUDGET * 100)}%)${streamUsage ? ` [真实usage: ${streamUsage.prompt_tokens}+${streamUsage.completion_tokens}${streamUsage.cached_tokens ? ` 缓存命中${streamUsage.cached_tokens}` : ''}]` : ' [估算]'}`)
+        // C2（20261102）：预算熔断已退役，totalTokensConsumed 仅统计观测
+        if (contextGuard.lastSummaryUsage > 0) {
+          totalTokensConsumed += contextGuard.lastSummaryUsage
+          contextGuard.lastSummaryUsage = 0
+        }
+        debugLog(`[ReAct] token 累计（观测）: ${totalTokensConsumed}${streamUsage ? ` [真实usage: ${streamUsage.prompt_tokens}+${streamUsage.completion_tokens}${streamUsage.cached_tokens ? ` 缓存命中${streamUsage.cached_tokens}` : ''}]` : ' [估算]'}`)
 
         // 用户在流式输出期间中止
         if (ctrl.signal.aborted) {
@@ -3305,14 +3860,13 @@ export const useAIStore = create<AIState>()(
           updatePlanFromParse(planWithStatus)
         }
 
-        // 优先使用原生 FC 结构化工具调用，无则 fallback 到文本标签解析
+        // 原生 FC 结构化工具调用（P0-2 后唯一路径；文本标签解析已砍除）
         let toolCallsToExecute: Array<ToolCall & { fcId?: string }> = []
-        // w1-6：解析失败明细（FC arguments 非法 JSON / 文本标签提取失败），回传 AI 自纠
+        // w1-6：解析失败明细（FC arguments 非法 JSON），回传 AI 自纠
         let parseFailures: string[] = []
 
-        if (structuredToolCalls && structuredToolCalls.length > 0) {
-          // 原生 FC 路径：模型通过 API 原生协议返回工具调用（支持并行执行全部）
-          const { parsed, failed } = parseStructuredToolCalls(structuredToolCalls)
+        {
+          const { parsed, failed } = parseStructuredToolCalls(structuredToolCalls ?? [])
           // 第四十五轮：批次参数丢失 → 下一轮 tool_choice 强制单调用（文本指引打不破
           // 模型重发同样并行批次的惯性，协议强制可以）；无论重试预算是否耗尽都设置——
           // 预算耗尽时注入分支静默，但强制仍能拯救下一轮
@@ -3327,21 +3881,6 @@ export const useAIStore = create<AIState>()(
           parseFailures = failed.map(
             (f) => `工具 ${f.name} 的调用未被执行：${f.error}。原始内容：${(f.rawArguments || '(空)').slice(0, 300)}`,
           )
-        } else {
-          // 文本标签 fallback 路径：模型用 <tool_call> 标签输出工具调用
-          const failedExtractions: string[] = []
-          const allToolCalls = parseToolCalls(fullContent, failedExtractions)
-          if (allToolCalls.length > 0) {
-            // P2-B2：文本模式也执行所有工具调用（串行），而非只取第一个
-            // 逐个执行而非并行，失败的工具不影响后续（executeToolBatch 内部按顺序处理）
-            toolCallsToExecute = allToolCalls.map((tc) => ({ ...tc, fcId: undefined }))
-            debugLog(`[ReAct][Text] ${allToolCalls.length} 个文本工具调用:`, allToolCalls.map((tc) => tc.tool).join(', '))
-            toolTraceEvent(
-              `文本协议解析: ${allToolCalls.length} 个工具调用`,
-              allToolCalls.map((tc) => ({ tool: tc.tool, argKeys: Object.keys(tc.args ?? {}) })),
-            )
-          }
-          parseFailures = failedExtractions.map((frag) => `<tool_call> 标签内容无法解析为工具调用。原始片段：${frag}`)
         }
 
         // 第四十五轮：解析干净的一轮重置重试预算——预算语义从"整个会话累计 2 次"改为
@@ -3368,23 +3907,10 @@ export const useAIStore = create<AIState>()(
           // 对话即将正常结束（无工具调用且非计划/执行模式）→ 兜底同步 plan 状态：
           // 将残留 running 步骤标记为 done，避免"对话已完成但计划未完成"的 bug
           syncPlanOnComplete()
-          // 没有工具调用 — 检测是否是"想继续但忘记输出工具调用"的情况
-          const contentTrimmed = fullContent.trim()
-
-          // 意图继续检测：AI 说了"接下来""然后"等但没输出 <tool_call>
-          const wantsToContinue = /接下来|然后|下一步|继续|下面|紧接着|随后|再来/.test(contentTrimmed)
-          // 短回复检测：回复很短且没有实质总结（可能是被截断）
-          // 例外：如果 thinking 有内容，说明 AI 在思考，不视为短回复——给 AI 纯思考的空间
-          const hasThinking = streamThinking.length > 0
-          const isShortReply = contentTrimmed.length < 200 && !contentTrimmed.includes('##') && !contentTrimmed.includes('总结') && !hasThinking
-
-          if ((wantsToContinue || isShortReply) && iteration > 0) {
-            // AI 没有工具调用 → 自然结束（对标 Trae：AI 自主判断完成）
-            debugLog('[ReAct] AI 未输出工具调用，本轮自然结束')
-            break
-          }
-
-          // 正常结束循环（AI 给出了完整总结，计划已在上方统一解析）
+          // 没有工具调用 → 自然结束（对标 Trae：AI 自主判断完成）
+          // P0-2：删意图继续检测与短回复检测——FC 下模型无 tool_calls 即真实结束，
+          // 文本协议时代的"想继续但忘写标签"启发式对 FC 是误判噪声（每轮白注入）
+          debugLog('[ReAct] AI 未输出工具调用，本轮自然结束')
           break
         }
 
@@ -3438,8 +3964,10 @@ export const useAIStore = create<AIState>()(
           .map((tc) => `${tc.tool}:${JSON.stringify(tc.args)}`)
           .sort()
           .join('|')
-        // 预先拆分：lastSuccessSignature 仅在闭包内赋值，TS 不追踪闭包写入，
-        // 下方 if 比较处它被收窄为 null → batchSigs 随之收窄为 never，分支内不可再调方法
+        // P2-3 分层激活：暂存本批工具名（下一轮请求组装时 resolveLayerActivation
+        // 消费——canvas_* 调用是 L2/L3 窗口续期信号）
+        prevLayerTools = toolCallsToExecute.map((tc) => tc.tool)
+        // 预先拆分：回调（onBreak/onIntervene）与 toolTraceGuard 用逐调用签名列表
         const batchSigList = batchSigs.split('|')
         // 幂等读取豁免（第七十轮）：纯幂等读取工具的重调不算死循环——AI 重调往往
         // 是因为上次结果已被老化截断，它在"等数据"不是"空转"。画板快照老化保留了
@@ -3449,47 +3977,19 @@ export const useAIStore = create<AIState>()(
         // （阈值3），失败死循环（阈值5）与迭代上限仍然兜底。
         const isIdempotentReadBatch = toolCallsToExecute.length > 0
           && toolCallsToExecute.every((tc) => tc.tool === 'canvas_get_snapshot')
-        if (batchSigs === lastSuccessSignature) {
-          sameSignatureCount++
-          if (sameSignatureCount >= MAX_SAME_CALLS && !isIdempotentReadBatch) {
-            // 第六十四轮：完整签名落盘（此前仅 console.warn 一行，报障时无据可查）
-            toolTraceGuard({
-              guard: 'loop',
-              count: 3,
-              signatures: batchSigList,  // 完整签名数组，不再 slice(0,3)
-              message: `连续 3 次完全相同的成功调用，判定死循环`,
-              level: 'warn',
-            })
-            pushLoopGuardMessage(3, true, batchSigs)
-            break
-          }
-        } else {
-          sameSignatureCount = 0
+        // P2-1：签名熔断状态机（lib/agent/loopGuard.ts createLoopGuard，send 闭包级
+        // 实例见上方声明）。record 内部按序判定：成功同签名第 3 次 → onIntervene
+        // （干预质询注入）；第 4 次 → onBreak('success-loop')（终断文案）；失败同签名
+        // 第 5 次 → onBreak('any-loop')。onBreak 完成副作用后抛 LoopGuardBreak，
+        // 此处 catch 转 break——与原内联 break 语义一致（终止主循环、历史保留）
+        pendingBreakSigs = batchSigs
+        pendingBreakSigList = batchSigList
+        try {
+          loopGuard.record(batchSigs, isIdempotentReadBatch)
+        } catch (e) {
+          if (!(e instanceof LoopGuardBreak)) throw e
+          break
         }
-
-    // 失败死循环检测：更长容忍度（5次），覆盖成功+失败
-    if (batchSigs === lastAnySignature) {
-      sameAnySignatureCount++
-      if (sameAnySignatureCount >= MAX_SAME_ANY_CALLS) {
-        toolTraceGuard({
-          guard: 'loop',
-          count: 5,
-          signatures: batchSigList,
-          message: `连续 5 次相同调用（${lastFailureLoopAllSuccess ? '全部成功，AI 未理解工具结果' : '含失败'}），判定死循环`,
-          level: 'error',  // 失败死循环比成功死循环更严重
-        })
-        // 文案修正（2026-09）：本分支统计的是「同签名重调」而非「重试失败」——
-        // 纯幂等读取（canvas_get_snapshot）被幂等豁免放行到本阈值时，5 次调用
-        // 可能全部 success:true，旧文案「反复以相同参数重试且一直失败」对用户
-        // 是误导排障方向。按最近批次实际成功状态分流出准确文案
-        pushLoopGuardMessage(5, lastFailureLoopAllSuccess, batchSigs)
-        break
-      }
-    } else {
-      sameAnySignatureCount = 0
-      lastAnySignature = batchSigs
-      lastFailureLoopAllSuccess = false
-    }
     // 变参连续读取软提醒（2026-09）：纯 canvas_get_snapshot 批次被幂等豁免放行后，
     // AI 可能以不同 include_details 参数连续重刷（每轮全量返回、签名互异，两道
     // 死循环闸全部漏过——实测 6 连拍烧 24 万名义 token）。
@@ -3594,17 +4094,6 @@ export const useAIStore = create<AIState>()(
       idempotentThinkingBloatStreak = 0
     }
 
-        // 文本模式：清理 AI 回复中的工具调用标签和思考标签
-        // FC 模式不需要清理（没有文本标签，content 可能已经是纯文本或空）
-        if (!structuredToolCalls && lastAssistant) {
-          setMsgs((msgs) =>
-            msgs.map((m) =>
-              m.id === lastAssistant.id
-                ? { ...m, content: stripToolCalls(fullContent) }
-                : m,
-            )
-          )
-        }
         // ============ 并行工具执行（已拆分为 executeToolBatch，保持行为一致） ============
         // 注：不自动标记 todo 状态——todo_write 工具是唯一写入者（对标 Trae）
         // 多写入者会导致状态闪烁（auto-mark 与 AI 的 todo_write 冲突）
@@ -3656,8 +4145,9 @@ export const useAIStore = create<AIState>()(
             }
           }
           // P1 per-step 摘要：扫描本轮新增的大工具结果，后台生成 LLM 摘要（次轮起降级进上下文）
+          // P2-1：callLLMLightweight 显式注入（compression.ts 不再读 useAIStore）
           for (const tm of getMsgs()) {
-            if (tm.isToolResult) scheduleToolResultSummary(tm)
+            if (tm.isToolResult) scheduleToolResultSummary(tm, callLLMLightweight)
           }
           // 校验失败熔断：整批全为参数校验拒绝（无成功、无执行类失败）→ 累计；否则清零。
           // 触发阈值即注入用户可见说明并终止循环——止损烧预算的死循环
@@ -3683,7 +4173,9 @@ export const useAIStore = create<AIState>()(
 
         // 探索预算计数（P1-3）：本轮工具若全是纯探索类（read/list/search）则累加，否则清零；
         // 连续 ≥阈值 轮只探索不产出 → 注入事实提示（每段探索只注入一次）
-        const EXPLORE_TOOLS = new Set(['read_file', 'list_directory', 'search_codebase', 'search_files', 'research'])
+        // 2026-10-30 对标复盘：阈值 3→5（竞品无轮数机制，3 轮过严催促过早——正常任务读 3 个文件就触发）；
+        // web_search 补入计数（原漏洞：连续联网搜索不触发探索预算）
+        const EXPLORE_TOOLS = new Set(['read_file', 'list_directory', 'search_codebase', 'search_files', 'research', 'web_search'])
         const isExploreOnly = toolCallsToExecute.length > 0 && toolCallsToExecute.every((tc) => EXPLORE_TOOLS.has(tc.tool))
         if (isExploreOnly) {
           consecutiveExploreTurns++
@@ -3692,7 +4184,7 @@ export const useAIStore = create<AIState>()(
             const exploreMsg: ChatMessage = {
               id: genId(),
               role: 'user',
-              content: `[事实] 已连续 ${consecutiveExploreTurns} 轮只做读取/搜索而未修改文件或产出结论。当前迭代 ${iteration + 1}。项目结构已在系统上下文中给出，已读文件内容仍在上下文中——如信息已足够请基于现有信息给出方案或修改，如确实缺少关键信息请明确指出缺失点。`,
+              content: `[事实] 已连续 ${consecutiveExploreTurns} 轮只做读取/搜索而未修改文件或产出结论。当前迭代 ${iteration + 1}。项目结构已在系统上下文中给出，已读文件内容仍在上下文中。现有信息通常已足够支撑方案或修改；若动手后发现关键内容缺失，随时回头补读（重读命中缓存回灌不耗 I/O）——这不算倒退。若确实缺少关键信息，请明确指出缺失点。`,
               createdAt: Date.now(),
               status: 'done',
               internal: true,
@@ -3722,12 +4214,8 @@ export const useAIStore = create<AIState>()(
           break
         }
 
-        // 同文件重复全量读硬中断：read_file 第4次全量读同一大文件时置 forceBreakLoop
-        // （软兜底的天花板：字符级防线会被"伪空转交替式退化"绕过，物理特征无法绕过）
-        if (get().forceBreakLoop) {
-          set({ forceBreakLoop: false })
-          break
-        }
+        // forceBreakLoop 硬中断已拆（2026-11-03 P0）：三重闸移除后无任何写入点，
+        // 死信号检测一并删除（调研报告 20261103_调研-上下文机制三重闸与竞品对标）
         // token 预算与空响应检查（已拆分为 checkBudgetAndLoops，保持行为一致）
         // 传入 hasToolCalls：FC 模式下有工具调用不算空响应（对标 Trae ReAct 语义）
         // P3：传入本轮工具结果总字符——结果丰富（≥2000 字符）的快速探索不计入伪空转
@@ -3772,17 +4260,12 @@ export const useAIStore = create<AIState>()(
       void fetchCreditBalance().catch(() => {})
     }
 
-    // P3B（gap-roadmap）：隔离任务收尾——解除 handle 路由 + 登记待合入卡片
-    // （无变更自动清理 worktree；有变更浮 WorktreeMergeCard 由用户合入/放弃）
-    try {
-      const wt = await import('@/lib/worktree')
-      const key = streamTaskId ?? 'top'
-      wt.unregisterIsolatedHandle(key)
-      if (options?.isolate) await wt.finalizeTaskWorktree(key)
-    } catch { /* 收尾失败不阻塞 */ }
-
     // P5② 遥测：任务完成埋点（步数 = 本任务工具批次次数；本地聚合，上报受开关控制）
     trackTaskDone(taskStepCount)
+
+    // P0-3 本地兜底：任务收尾时防抖落盘会话快照（网络故障时离线恢复的种子）。
+    // 3 秒防抖：连续多任务收尾只触发最后一次写盘
+    scheduleSessionSnapshot()
 
     // direction B：循环结束，phase 重置为 idle（无论正常结束还是异常；task/top 分流）
     if (!isBg()) {
@@ -3826,7 +4309,9 @@ export const useAIStore = create<AIState>()(
     })),
 
   // 重试指定 AI 回复（mode-aware：用户在当前模式操作的就是顶层 messages）
-  // 删除该 AI 消息及其后的所有消息，用触发它的原 user 消息重新触发 send
+  // P1-4 消息树（2026-11-01）：不再物理截断——本地截断后重发时带分支锚点
+  // （parent_message_id=被重试 user 消息的后端父 id），新回复在服务端挂为
+  // 兄弟分支；旧分支完整保留，可用 ‹k/n› 切换器随时切回。
   regenerateMessage: (messageId) => {
     const s = get()
     // 如果正在流式输出，先停止（避免 send 因 isStreaming 直接返回）
@@ -3844,17 +4329,20 @@ export const useAIStore = create<AIState>()(
     }
     if (userIdx < 0) return
     const userMsg = msgs[userIdx]
-    // P7 修复：截断后端 DB 旧消息（本地截断后重发，DB 残留两代回答并排的根因）
-    if (s.currentConversationId != null) {
-      truncateServerMessages(s.currentConversationId, msgs.slice(userIdx))
-    }
+    // P1-4：分支锚点——被重试的 user 消息在服务端的 parent_id。旧分支 DB
+    // 记录保留；新 user 挂同一 parent 成兄弟分支。user 消息来自本轮新建
+    // （无 serverParentId）时锚点缺省（服务端取 active_leaf_id 兜底）
+    const branchParent = userMsg.serverParentId ?? null
     // 删除该 user 消息及其后的所有消息，并清空当前计划（与新对话流程一致）
     set({ messages: msgs.slice(0, userIdx), currentPlan: [] })
     // 用原 user 消息内容重新触发 send（references 一并保留；send 内部按 mode 路由）
-    void get().send(userMsg.content, userMsg.references)
+    void get().send(userMsg.content, userMsg.references, {
+      branchParentMessageId: branchParent,
+    })
   },
 
   // 编辑用户消息（mode-aware）：替换为新内容，删除原消息及其后的所有 AI 回复，重新触发 send
+  // P1-4 消息树（2026-11-01）：同 regenerate——分支锚点重发，旧分支保留可切回
   editUserMessage: (messageId, newContent) => {
     const trimmed = newContent.trim()
     if (!trimmed) return
@@ -3865,14 +4353,36 @@ export const useAIStore = create<AIState>()(
     const idx = msgs.findIndex((m) => m.id === messageId)
     if (idx < 0) return
     const userMsg = msgs[idx]
-    // P7 修复：截断后端 DB 旧消息（含被编辑的这条 user 消息本身——重发的是修改后版本）
-    if (s.currentConversationId != null) {
-      truncateServerMessages(s.currentConversationId, msgs.slice(idx))
-    }
+    // P1-4：分支锚点（被编辑 user 的服务端 parent_id；编辑版作为兄弟分支落库）
+    const branchParent = userMsg.serverParentId ?? null
     // 删除该消息及其后的所有消息，并清空当前计划
     set({ messages: msgs.slice(0, idx), currentPlan: [] })
     // 用新内容重新触发 send（保留原 references）
-    void get().send(trimmed, userMsg.references)
+    void get().send(trimmed, userMsg.references, {
+      branchParentMessageId: branchParent,
+    })
+  },
+
+  // P1-4 消息树：切换分支（‹k/n› 切换器）。后端 switch-branch 仅改
+  // active_leaf_id 指针（零删除），随后按新链重新拉取会话详情重建本地列表
+  switchBranch: async (leafMessageId) => {
+    const convId = get().currentConversationId
+    if (convId == null) return
+    try {
+      await apiFetch(
+        `/api/client/chat/conversations/${convId}/switch-branch`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ leaf_message_id: leafMessageId }),
+        },
+        15000,
+      )
+      // 切换成功：按新链重拉（loadConversation 走激活分支模式）
+      await get().loadConversation(convId)
+    } catch (e) {
+      console.error('[switchBranch] 切换分支失败:', e)
+    }
   },
 
   continueGeneration: (messageId) => {
@@ -3973,26 +4483,17 @@ export const useAIStore = create<AIState>()(
     const token = useAuthStore.getState().token
     if (!token) return
     try {
-      // P1.1 修复：分页拉全量历史。后端默认 limit=100 且按 id.asc 返回最早 100 条，
-      // 长对话（ReAct 每轮 2-4 条消息）超 100 条时最新消息被截掉——"只能看到开头"的必现根因。
-      // 改为循环翻页直到拉全，每页 500（后端上限）。
-      const PAGE_LIMIT = 500
-      let offset = 0
-      let allMessages: ServerMessage[] = []
-      for (;;) {
-        // 加载长对话历史可能返回较大 payload，传入 30s 超时（默认 10s 可能不够）
-        const data = await apiFetch<{ messages?: ServerMessage[] }>(
-          `/api/client/chat/conversations/${id}?limit=${PAGE_LIMIT}&offset=${offset}`,
-          {},
-          30000,
-        )
-        if (!data) return
-        const page = data.messages ?? []
-        allMessages = allMessages.concat(page)
-        if (page.length < PAGE_LIMIT) break // 拉全
-        offset += page.length
-      }
-      const data = { messages: allMessages }
+      // P0-3 尾部优先加载（2026-11-01）：首屏只拉最近 TAIL_PAGE 条（tail 模式），
+      // 更早历史不预拉——300+ 消息长会话旧方案（循环翻页拉全量）首屏秒级白屏。
+      // 更早历史按需补拉：loadOlderMessages(before_id) 供向上滚动触发。
+      // 后端 tail/before_id 游标分页见 chat.py get_conversation（P0-3）。
+      const TAIL_PAGE = 50
+      const data = await apiFetch<{ messages?: ServerMessage[]; has_more?: boolean; context?: { files: Record<string, { content: string; readAt: string; modified: boolean }> } | null }>(
+        `/api/client/chat/conversations/${id}?tail=${TAIL_PAGE}`,
+        {},
+        30000,
+      )
+      if (!data) return
 
       // 将后端消息转为前端格式
       // 恢复完整 metadata：thinking 思考过程、fcToolCalls 工具调用、creditsConsumed 积分消耗
@@ -4002,16 +4503,31 @@ export const useAIStore = create<AIState>()(
         const meta = m.metadata ?? {}
         return {
           id: `server-${m.id}`,
-          role: m.role as 'user' | 'assistant',
+          role: m.role as 'user' | 'assistant' | 'tool',
           content: m.content,
           createdAt: new Date(m.created_at).getTime(),
           status: 'done' as const,
+          // P1-4 消息树：父消息 id + 兄弟数/序号 + 自身 DB id（‹k/n› 切换器数据源）
+          serverId: m.id,
+          ...(m.parent_id != null ? { serverParentId: m.parent_id } : {}),
+          ...(m.sibling_count != null && m.sibling_count > 1 ? { siblingCount: m.sibling_count } : {}),
+          ...(m.sibling_index != null ? { siblingIndex: m.sibling_index } : {}),
           // 恢复 thinking 思考过程（GLM-5.x 的 reasoning_content）
           ...(meta.thinking ? { thinking: meta.thinking } : {}),
           // 恢复 fcToolCalls 工具调用（原生 function calling，回传 LLM 用）
           ...(meta.fcToolCalls ? { fcToolCalls: meta.fcToolCalls } : {}),
           // w3-3 多模态：恢复用户消息携带的图片（粘贴/截图输入的缩略图）
           ...(meta.images && meta.images.length > 0 ? { images: meta.images } : {}),
+          // P0-3：恢复工具执行结果（role=tool）——internal=true 隐藏 UI 但保留在
+          // buildLLMMessages 输出里（AI 继续推理需要工具结果）；fcToolCallId 从
+          // metadata.tool_call_id 恢复（关联 assistant 的 fcToolCalls）
+          ...(m.role === 'tool' ? {
+            internal: true,
+            isToolResult: true,
+            ...(meta.tool_call_id ? { fcToolCallId: meta.tool_call_id } : {}),
+          } : {}),
+          // P0-3：中止残篇标记（后端 metadata.aborted）——渲染为"已中止"样式
+          ...(meta.aborted ? { status: 'interrupted' as const } : {}),
         }
       })
 
@@ -4022,12 +4538,48 @@ export const useAIStore = create<AIState>()(
         totalTokens: 0,
         // direction B：加载历史对话时重置 phase 到 idle
         phase: 'idle',
-        // 对标 Trae：恢复后端持久化的 context（已读文件内容）
-        conversationContext: (data as { context?: { files: Record<string, { content: string; readAt: string; modified: boolean }> } | null }).context ?? { files: {} },
+        // P0-3：游标分页元数据（has_more=true 时上方渲染"加载更早消息"入口）
+        olderMessagesCursor: data.has_more
+          ? { convId: id, beforeId: messages.length > 0 ? Number(messages[0].id.replace('server-', '')) : null, hasMore: true }
+          : null,
+        // 对标 Trae：恢复后端持久化的 context（已读文件内容）。
+        // P3-2（20261102 二阶 PRD）：全部标 stale——持久化的 content 是会话当时的
+        // 磁盘快照，恢复后磁盘可能已变（上次会话后用户/AI 改过、git 操作过）。
+        // stale 语义 = buildContext 只注入清单不注入全文，AI 需要时 read_file 拿真现状，
+        // 消除"恢复的历史快照 vs 磁盘现状"幻觉（实测 AI 靠行数字符数侦探推理文件状态）。
+        conversationContext: (() => {
+          const files: AIState['conversationContext']['files'] = {}
+          for (const [p, f] of Object.entries(data.context?.files ?? {})) {
+            files[p] = { ...f, stale: true }
+          }
+          return { files }
+        })(),
       })
     } catch (e) {
       // P2-20 修复：加载失败时通知用户，而非完全静默
       console.error('[loadConversation] 加载对话失败:', e)
+      // P0-3 本地兜底：网络失败时读本地快照离线恢复（.zyctx/session-{id}.json）
+      const snapshot = await readSessionSnapshot(id)
+      if (snapshot && snapshot.length > 0) {
+        set({
+          messages: snapshot,
+          currentConversationId: id,
+          currentPlan: [],
+          totalTokens: 0,
+          phase: 'idle',
+          olderMessagesCursor: null,
+          conversationContext: { files: {} },
+        })
+        const offlineMsg: ChatMessage = {
+          id: `offline_${Date.now()}`,
+          role: 'assistant',
+          content: '⚠️ 服务端连接失败，已从本地快照离线恢复本次会话（部分工具结果可能已截断）。网络恢复后重新打开会话可获取完整历史。',
+          createdAt: Date.now(),
+          status: 'done',
+        }
+        set((s) => ({ messages: [...s.messages, offlineMsg] }))
+        return
+      }
       const errorMsg = {
         id: `err_${Date.now()}`,
         role: 'assistant' as const,
@@ -4039,6 +4591,68 @@ export const useAIStore = create<AIState>()(
     }
   },
 
+  // P0-3 尾部优先加载：向上滚动补拉更早历史（before_id 游标）。
+  // 拉到的消息前插到 messages（时间线更早）；游标推进到本页最早一条；
+  // has_more=false 时置 null（"加载更早"入口消失）。
+  loadOlderMessages: async () => {
+    const cursor = get().olderMessagesCursor
+    const token = useAuthStore.getState().token
+    if (!cursor || cursor.beforeId == null || !token) return
+    // 并发防抖：拉取中重复触发（滚动事件连发）直接跳过
+    if (contextGuard.loadOlderInFlight) return
+    contextGuard.loadOlderInFlight = true
+    try {
+      const PAGE = 50
+      const data = await apiFetch<{ messages?: ServerMessage[]; has_more?: boolean }>(
+        `/api/client/chat/conversations/${cursor.convId}?tail=${PAGE}&before_id=${cursor.beforeId}`,
+        {},
+        30000,
+      )
+      if (!data?.messages?.length) {
+        set({ olderMessagesCursor: null })
+        return
+      }
+      const older: ChatMessage[] = data.messages.map((m: ServerMessage) => {
+        const meta = m.metadata ?? {}
+        return {
+          id: `server-${m.id}`,
+          role: m.role as 'user' | 'assistant' | 'tool',
+          content: m.content,
+          createdAt: new Date(m.created_at).getTime(),
+          status: 'done' as const,
+          // P1-4 消息树：父消息 id + 兄弟数/序号 + 自身 DB id（补拉页同源恢复）
+          serverId: m.id,
+          ...(m.parent_id != null ? { serverParentId: m.parent_id } : {}),
+          ...(m.sibling_count != null && m.sibling_count > 1 ? { siblingCount: m.sibling_count } : {}),
+          ...(m.sibling_index != null ? { siblingIndex: m.sibling_index } : {}),
+          ...(meta.thinking ? { thinking: meta.thinking } : {}),
+          ...(meta.fcToolCalls ? { fcToolCalls: meta.fcToolCalls } : {}),
+          ...(m.role === 'tool' ? {
+            internal: true,
+            isToolResult: true,
+            ...(meta.tool_call_id ? { fcToolCallId: meta.tool_call_id } : {}),
+          } : {}),
+          ...(meta.aborted ? { status: 'interrupted' as const } : {}),
+        }
+      })
+      // 判重兜底：切换会话竞态（拉取期间用户切走）时丢弃本页
+      if (get().currentConversationId !== cursor.convId) return
+      const existingIds = new Set(get().messages.map((m) => m.id))
+      const fresh = older.filter((m) => !existingIds.has(m.id))
+      const newBeforeId = fresh.length > 0 ? Number(fresh[0].id.replace('server-', '')) : null
+      set((s) => ({
+        messages: [...fresh, ...s.messages],
+        olderMessagesCursor: data.has_more && newBeforeId != null
+          ? { convId: cursor.convId, beforeId: newBeforeId, hasMore: true }
+          : null,
+      }))
+    } catch (e) {
+      console.error('[loadOlderMessages] 补拉历史失败:', e)
+    } finally {
+      contextGuard.loadOlderInFlight = false
+    }
+  },
+
   // 纯读预览（2026-10 UI 项 1）：拉取会话消息供弹窗右栏定位列表展示（只取用户
   // 消息——定位"我问过什么"），不切换会话不写 store（loadConversation 是全量切换）
   fetchConversationPreview: async (id) => {
@@ -4046,7 +4660,7 @@ export const useAIStore = create<AIState>()(
     if (!token) return []
     try {
       const data = await apiFetch<{ messages?: ServerMessage[] }>(
-        `/api/client/chat/conversations/${id}`,
+        `/api/client/chat/conversations/${id}?limit=12`,
         {},
         30000,
       )
@@ -4071,6 +4685,8 @@ export const useAIStore = create<AIState>()(
       totalTokens: 0,
       // direction B：新对话时重置 phase 到 idle
       phase: 'idle',
+      // P0-3：新对话清空补拉游标（无更早历史）
+      olderMessagesCursor: null,
       // 对标 Trae：新对话清空已读文件 context
       conversationContext: { files: {} },
     })
@@ -4171,470 +4787,71 @@ if (typeof window !== 'undefined' && 'desktopAPI' in window) {
  * 能力由 resolveTarget 的 'task'/'top' 两路解析承担（见 send 内实现）。
  */
 
-/**
- * 构建发给 LLM 的消息数组（带三级上下文压缩）。
- *
- * 关键处理：
- * 1. 过滤掉工具状态消息（role: 'assistant' + isToolResult），它们是 UI 专用，不应发给 LLM
- * 2. 跳过空内容的 assistant 消息（stripToolCalls 后可能为空）
- * 3. 合并连续同角色消息（如 user 消息后紧跟工具结果消息，都是 user 角色），避免 OpenAI API 报错
- * 4. 阶段4-2: 三级上下文压缩 — 超阈值时自动摘要历史消息
- *    - 头部：第一条用户消息（任务目标）始终保留原文
- *    - 尾部：最近 6 条消息始终保留原文（当前工作上下文）
- *    - 中间：超阈值时按消息类型压缩（工具结果只保留 meta 头 + 前 3 行；长文本截断到 300 字符）
- */
-/** 发送给 LLM 的消息格式（支持原生 function calling）
- *  role 使用联合类型收紧（替代 string），避免拼装时传入非法角色
- */
-interface LLMMessage {
-  role: ChatRole
-  content: string | null
-  tool_calls?: Array<{ id: string; type: string; function: { name: string; arguments: string } }>
-  tool_call_id?: string
-  name?: string
-  /** w3-3 多模态：user 消息携带的图片 dataUrl（后端 ChatMessage.images 旁路字段） */
-  images?: string[]
-  /** 用户长输入存档路径（透传自 ChatMessage.archivedPath，压缩标记引用） */
-  archivedPath?: string
+/** ============ P0-3 本地兜底：会话快照防抖落盘（离线恢复种子） ============
+ *  动机：loadConversation 依赖网络。服务端不可达时历史完全丢失（对话数据
+ *  只存服务端 DB，无任何本地副本）——用户重启客户端后白屏无历史。
+ *  方案：任务收尾（send finally 后）3 秒防抖把当前会话消息快照写入项目
+ *  .zyctx/session-{convId}.json；loadConversation 网络失败时读快照恢复 +
+ *  toast 提示"离线恢复"。快照只含展示所需字段（content/role/status/时间），
+ *  不含 transient/internal 消息（它们只服务当轮推理，无恢复价值）。 */
+const SESSION_SNAPSHOT_DEBOUNCE_MS = 3000
+let sessionSnapshotTimer: ReturnType<typeof setTimeout> | null = null
+
+function scheduleSessionSnapshot(): void {
+  if (sessionSnapshotTimer) clearTimeout(sessionSnapshotTimer)
+  sessionSnapshotTimer = setTimeout(() => {
+    sessionSnapshotTimer = null
+    void writeSessionSnapshot()
+  }, SESSION_SNAPSHOT_DEBOUNCE_MS)
 }
 
-/** 估算单条 LLM 消息 token（含 content + tool_calls）
- * 对标 Trae：客户端统计每轮净 token，含工具调用 arguments 开销
- * 修复原 buildLLMMessages 只算 content 漏算 tool_calls 导致 budget 永不超阈的问题
- */
-function estimateMessageTokens(msg: LLMMessage): number {
-  let tokens = estimateTokens(msg.content ?? '')
-  if (msg.tool_calls) {
-    for (const tc of msg.tool_calls) {
-      // OpenAI 协议固定开销（id/type/name）≈ 10 token + arguments 字符串
-      tokens += 10 + estimateTokens(tc.function.arguments ?? '')
-    }
-  }
-  // w3-3 多模态：图片按张估算（与后端 _IMAGE_TOKENS_EACH 对齐，上下文用量统计对图片有感知）
-  if (msg.images) {
-    tokens += msg.images.length * 800
-  }
-  return tokens
-}
-
-/** 压缩单条消息内容（保留关键事实，丢弃冗长细节）
- * 策略按消息类型：
- *  - 工具结果（含 <tool_results>）：提取每个 <tool_result> 的 <meta> JSON + 前 3 行可视化内容
- *  - 用户消息：保留前 300 字符（通常包含任务意图）
- *  - assistant 消息：保留首段（思考/总结）+ 工具调用名称列表
- *  - 带 fcToolCalls 的 assistant：保留 content（通常很短）+ tool_calls 结构不变
- */
-
-/** 对标 Trae：工具结果生命周期管理（主动淘汰）
- * 在 budget 检查之前，对旧工具结果按类型截断：
- * - 最近 2 条消息（1 个工具调用）：完整保留（AI 正在用的上下文）
- * - 第 2-3 个工具调用（2-6 条消息前）：保留 meta + 前 8 行（可追溯）
- * - 更早：只保留 meta 摘要（一行，对标 Trae eviction）
- *
- * 按工具类型差异化截断：
- * - read_file: 非常旧时 → "[已读取 {path}, {N} 行]"（一行，16000→20 token）
- * - get_errors: 非常旧时 → "[检查: {N} 个错误]" 或 "[检查通过]"（一行）
- * - run_command: 非常旧时 → 保留 exit_code + 最后 3 行
- * - edit_file: 始终保留完整 diff（AI 需要知道改了什么）
- * - search_*: 非常旧时 → 只保留文件路径列表
- */
-function ageToolResults(messages: LLMMessage[], keepRecent: number): LLMMessage[] {
-  if (messages.length <= 2) return messages
-  const result: LLMMessage[] = [...messages]
-  // 最近 2 条消息完整保留（1 个工具调用 = AI 当前在用的上下文）
-  const fullKeep = 2
-  // 第 2-3 个工具调用（中等旧）：meta + 8 行
-  const mediumOldStart = Math.max(0, result.length - keepRecent)
-  // 更早（非常旧）：只保留摘要
-  const veryOldStart = Math.max(0, result.length - keepRecent * 2)
-
-  for (let i = 0; i < result.length - fullKeep; i++) {
-    const msg = result[i]
-
-    // 对标 Trae：assistant 带 tool_calls 的老化（修复原逻辑漏处理导致 tool_calls 永不老化的根因）
-    // 保留 tool_calls[].id 和 function.name 维持 OpenAI 配对，arguments 摘要化
-    if (msg.role === 'assistant' && msg.tool_calls && msg.tool_calls.length > 0) {
-      const veryOld = i < veryOldStart
-      const mediumOld = i < mediumOldStart
-      if (veryOld || mediumOld) {
-        const agedToolCalls = msg.tool_calls.map(tc => ageToolCall(tc, veryOld))
-        const contentStr = msg.content ?? ''
-        const maxLen = veryOld ? 80 : 200
-        const agedContent = contentStr.length > maxLen
-          ? contentStr.slice(0, maxLen) + '...[已老化]'
-          : contentStr
-        result[i] = {
-          ...msg,
-          content: agedContent || null,
-          tool_calls: agedToolCalls,
-        }
-      }
-      // tool_calls 消息已处理，跳过下面的 content-only 老化
-      continue
-    }
-
-    if (!msg.content) continue
-    const isToolResult = msg.role === 'tool' || (msg.role === 'user' && msg.content.includes('<tool_results>'))
-    if (!isToolResult) continue
-
-    // 最近 fullKeep 条消息跳过（完整保留），其余全部老化
-    // veryOld = 非常旧（keepRecent*2 之前）→ 激进截断
-    // !veryOld = 中等旧（keepRecent 范围内但不是最近 2 条）→ meta + 8 行
-    const veryOld = i < veryOldStart
-    const aged = ageToolResultContent(msg.content, veryOld)
-    if (aged !== msg.content) {
-      result[i] = { ...msg, content: aged }
-    }
-  }
-  return result
-}
-
-/** 老化单个 tool_call：保留 id+name 维持 OpenAI 配对，arguments 摘要化
- * 对标 Trae：tool_calls arguments 视为可老化内容（破解数据显示客户端统计被压缩，
- *  92.8% 缓存命中率不可能在不老化 arguments 的情况下达成）
- */
-function ageToolCall(
-  tc: { id: string; type: string; function: { name: string; arguments: string } },
-  veryOld: boolean
-) {
-  const argsStr = tc.function.arguments ?? ''
-
-  if (veryOld) {
-    // 非常旧：仅保留关键标识字段，丢弃 content/old_string/new_string 等大字段
-    // edit_file/create_file 的 arguments 可达 5000+ token，此处压缩到 ~30 token
-    let summary = '{}'
-    try {
-      const args = JSON.parse(argsStr || '{}')
-      const keys = ['path', 'command', 'query', 'file', 'url', 'pattern', 'cwd', 'node_id', 'tool']
-      const kept: Record<string, string> = {}
-      for (const k of keys) {
-        if (typeof args[k] === 'string') {
-          const v = args[k] as string
-          kept[k] = v.length > 80 ? v.slice(0, 80) + '...' : v
-        }
-      }
-      summary = JSON.stringify(kept)
-    } catch {
-      // P0-B（2026-09）：非法 JSON（invalid_json 失败回传的场景）——旧逻辑直接
-      // summary='{}' 丢弃全部信息，且 3000 字坏参数原文原样躺在上下文每轮重发
-      // （150 万事故中失败-重试循环的隐性放大器：失败次数 × 坏参数长度）。折半
-      // 保留头部（通常含 node_id/工具名等自纠所需标识），字符级截断
-      summary = JSON.stringify({ __unparseable: true, raw_head: argsStr.slice(0, 200) })
-    }
-    return { ...tc, function: { name: tc.function.name, arguments: summary } }
-  }
-
-  // 中等旧：arguments 截断到前 300 字符（保留可读性，限制体积）
-  if (argsStr.length > 300) {
-    // P0-B：非法 JSON（parse 失败）不适用 300 字可读性截断——失败重试期需要的是
-    // "哪错了"而非原文（原文模型自己会重写）。200 字头部 + 标记
-    let isBadJson = false
-    try { JSON.parse(argsStr || '{}') } catch { isBadJson = true }
-    const cut = isBadJson ? 200 : 300
-    return {
-      ...tc,
-      function: { name: tc.function.name, arguments: argsStr.slice(0, cut) + (isBadJson ? '...[非法JSON已老化截断，重写完整参数]' : '...[已老化截断]') }
-    }
-  }
-  return tc
-}
-
-/** 按工具类型截断工具结果内容 */
-function ageToolResultContent(content: string, veryOld: boolean): string {
-  // 文本模式：<tool_results><tool_result tool="xxx">...</tool_result></tool_results>
-  // FC 模式：可能是纯文本或包含 <tool_result> 标签
-  const toolResultMatch = content.match(/<tool_result\s+tool="(\w+)">([\s\S]*?)<\/tool_result>/)
-
-  if (toolResultMatch) {
-    const [, toolName, inner] = toolResultMatch
-    const agedInner = ageSingleToolResult(toolName, inner, veryOld)
-    return content.replace(toolResultMatch[0], `<tool_result tool="${toolName}">${agedInner}</tool_result>`)
-  }
-
-  // FC 模式纯文本：尝试从内容推断工具类型
-  if (veryOld) {
-    // 大量代码行 → 可能是 read_file 结果
-    const lines = content.split('\n')
-    if (lines.length > 50) {
-      // 内容已缓存在 conversationContext（见「已读取文件清单」），老化文本不诱导重读
-      return `[已读取文件, ${lines.length} 行]\n（已老化；符号概览见系统上下文「已读文件符号概览」，需实现细节用 read_file + offset/limit 续读）`
-    }
-    // 命令输出 → 保留最后 3 行
-    if (lines.length > 20) {
-      return lines.slice(-3).join('\n') + `\n...(已老化截断，保留最后 3 行)`
-    }
-  }
-  return content
-}
-
-/** 单个工具结果的老化策略（对标 Trae per-tool-type eviction） */
-function ageSingleToolResult(toolName: string, inner: string, veryOld: boolean): string {
-  // 提取 meta
-  const metaMatch = inner.match(/<meta>(\{.*?\})<\/meta>/)
-  let meta: Record<string, unknown> = {}
-  if (metaMatch) {
-    try { meta = JSON.parse(metaMatch[1]) } catch { /* ignore */ }
-  }
-  const metaStr = metaMatch ? metaMatch[0] : ''
-
-  // 工作集钉住（PICHAY 式 pinning，复盘三修复）：重复读取过的文件 = 热页，
-  // 其 read_file 结果跳过一切老化（中等旧删除与 veryOld 摘要都跳过）——
-  // "回灌→老化→再读"拉锯的机制级断路器。
-  if (toolName === 'read_file' && typeof meta.target === 'string' && useAIStore.getState().isPathPinned(meta.target)) {
-    return inner
-  }
-
-  // 提取状态行（✅/❌）
-  const statusLine = inner.split('\n').find((l: string) => /^\s*[✅❌]/.test(l)) ?? ''
-
-  // 提取 result_data
-  const dataMatch = inner.match(/<result_data>\n?([\s\S]*?)<\/result_data>/)
-  const dataContent = dataMatch ? dataMatch[1] : ''
-  const dataLines = dataContent.split('\n').filter((l) => l && !l.startsWith('<meta>'))
-
-  if (!veryOld) {
-    // 中等旧：保留 meta + 前 8 行（可追溯但体积可控）。
-    // canvas_get_snapshot 特化（2026-09）：快照结果是 JSON.stringify(body, null, 2)，
-    // 前 8 行 ≈ 1 个节点——AI 眼里节点列表「消失」就会反复重刷快照（实测 6 连拍）。
-    // 对齐 veryOld 分支策略：保留全部节点的 id/type/title/status 摘要行，截掉
-    // prompt/edges 大字段
-    if (toolName === 'canvas_get_snapshot') {
-      const nodeLines = dataLines.filter((l: string) =>
-        /"id"|"type"|"title"|"status"/.test(l) && !/node_count|edge_count|"edges"/.test(l),
-      )
-      const kept = nodeLines.slice(0, 40).join('\n')
-      const dropped = dataLines.length - kept.split('\n').filter(Boolean).length
-      return `${statusLine}${metaStr ? '\n' + metaStr : ''}\n${kept ? '<result_data>\n' + kept + (dropped > 0 ? `\n...(已老化，其余 ${dropped} 行截断；节点摘要已保留 id/type/title/status，已查详情的节点清单见系统上下文「画板节点已查索引」——已查过的节点重拍快照无新信息，仅未查过的节点才需 include_details)` : '') + '\n</result_data>' : ''}`
-    }
-    // 删除+占位（2026-10 改造点 4，对标 Claude Code context editing）：
-    // 中等旧工具结果原本保留"前 8 行"半残预览——半残内容有两大害处：
-    // ① 诱导误读（AI 把 8 行片段当全貌，复盘一/二的核心事故源）；
-    // ② 占 token 却信息量极低。改为诚实占位声明：删了什么、为什么删、怎么取回。
-    // 复盘三修正（阈值口径）：判定单位从"行数>8"改为"字符数>3000"——
-    // 335 行/2.6K 字符的章节类短文件曾因行数口径被误删（省 2K token 杀死工作对象）；
-    // 行数多≠体积大（诗歌/剧本/JSON/日志全是多行小文件）。≤3000 字符保留全文：
-    // 最近 6-12 条窗口内小结果 ×3K ≈ 上限 30K 字符，成本有界；万字符级大结果照删。
-    // （PICHAY 论文同款思路：驱逐候选 = 超过 τ 轮 AND 超过 s_min 字节——尺寸用字节口径）
-    if (dataContent.length > 3000) {
-      const target = (meta.target as string) ?? ''
-      return `${statusLine}${metaStr ? '\n' + metaStr : ''}\n〔系统提示：此工具结果共 ${dataLines.length} 行（${dataContent.length} 字符），已从上下文删除以释放空间。这不是错误——重新调用 ${toolName} 可随时取回完整内容（read_file 重读命中缓存回灌不耗 I/O；带 offset/limit 续读更省）。已读文件符号概览见系统上下文${target ? `（目标: ${target}）` : ''}〕`
-    }
-    const preview = dataLines.slice(0, 8).join('\n')
-    return `${statusLine}${metaStr ? '\n' + metaStr : ''}\n${preview ? '<result_data>\n' + preview + '\n</result_data>' : ''}`
-  }
-
-  // 非常旧：按工具类型差异化截断
-  switch (toolName) {
-    case 'canvas_get_snapshot': {
-      // 画板快照是"画板当前状态的唯一读取通道"——default 的"保留前 3 行"会把
-      // 节点列表截到只剩表头，AI 看不到节点 id/类型/duration 就会反复重调快照
-      // （实测死循环：连续 3 次相同 snapshot 调用被兜底截停）。
-      // 老化策略：保留状态行 + 完整节点摘要行（每节点一行：id|类型|标题|状态），
-      // 截掉 prompt 正文等大字段。重调 snapshot 即可取回详情（幂等、不耗生成配额）。
-      const nodeLines = dataLines.filter((l) =>
-        /^[-•*\d]/.test(l) || /→/.test(l) || /id/i.test(l.slice(0, 30)),
-      )
-      const kept = nodeLines.slice(0, 30).join('\n')
-      const dropped = dataLines.length - Math.min(nodeLines.length, 30)
-      return `${statusLine}${metaStr ? '\n' + metaStr : ''}\n${kept ? '<result_data>\n' + kept + (dropped > 0 ? `\n...(已老化，其余 ${dropped} 行截断)` : '') + '\n</result_data>' : ''}\n（已老化；节点摘要已保留（id/类型/标题/状态），prompt 等大字段截断——已查详情的节点见系统上下文「画板节点已查索引」（重拍快照无新信息），仅未查过的节点才需 canvas_get_snapshot include_details 查询）`
-    }
-    case 'read_file': {
-      const target = (meta.target as string) ?? '未知文件'
-      const lineCount = dataLines.length
-      // 对标 Trae：文件内容靠 tool_result 历史 + 上下文压缩维持；系统上下文只提供符号概览。
-      // 完整读不诱导重读：完整内容已存于 conversationContext 缓存（不老化），read_file 重读会命中缓存
-      // 回灌完整内容（不耗 I/O）。
-      // 方案 D：部分读（line_range/auto_truncated）不再谎称"完整内容已存缓存"——partial 缓存
-      // 只有行段，谎言会让 AI 依赖不存在的完整缓存规划任务；如实指向行段清单与续读方式。
-      const readMode = (meta.ext as { read_mode?: string } | undefined)?.read_mode
-      if (readMode === 'line_range' || readMode === 'auto_truncated' || readMode === 'cached_range') {
-        return `${statusLine}\n[已读取 ${target}, 本段 ${lineCount} 行]\n（已老化；已读行段清单见系统上下文「已读取文件清单」，重读已读行段命中缓存回灌不耗 I/O，未读行段用 read_file offset/limit 续读）`
-      }
-      return `${statusLine}\n[已读取 ${target}, ${lineCount} 行]\n（已老化；完整内容已存于上下文缓存，read_file 重读命中缓存回灌完整内容，不耗 I/O）`
-    }
-    case 'list_directory': {
-      // 闭环C修复：list_directory 无去重缓存（不像 read_file 有 conversationContext），
-      // 旧逻辑落入 default 分支只保留 3 行 → AI 看到历史"目录只有 3 行" → 误判信息缺失 →
-      // 反复 list_directory 死循环。修复：老化时明确指向系统上下文「文件清单」，
-      // 打破"老化→信息真空→重读→又老化"循环（与 read_file 老化分支同构）。
-      const target = (meta.target as string) ?? '项目根'
-      return `${statusLine}\n[已列出 ${target} 目录结构]\n（已老化；完整项目结构见系统上下文「文件清单」，无需重新 list_directory）`
-    }
-    case 'get_errors': {
-      const hasErrors = (meta.has_errors as boolean) ?? false
-      const exitCode = (meta.exit_code as number)
-      if (hasErrors || (exitCode && exitCode > 0)) {
-        return `${statusLine}\n[检查: 发现错误, exit_code=${exitCode ?? '?'}]\n（已老化，如需详情请重新 get_errors）`
-      }
-      return `${statusLine}\n[检查通过, 无错误]\n（已老化）`
-    }
-    case 'run_command': {
-      const exitCode = (meta.exit_code as number)
-      const tail = dataLines.slice(-3).join('\n')
-      return `${statusLine}\n[命令完成, exit_code=${exitCode ?? '?'}]\n${tail ? '<result_data>\n' + tail + '\n</result_data>' : ''}\n（已老化，保留最后 3 行）`
-    }
-    case 'search_codebase':
-    case 'search_files': {
-      // 只保留文件路径（去掉代码片段）
-      const paths = dataLines.filter((l: string) => l.trim().startsWith('- ') || l.trim().startsWith('•'))
-        .slice(0, 20).join('\n')
-      return `${statusLine}\n[搜索结果, ${paths ? paths.split('\n').length + ' 个匹配' : '无匹配'}]\n${paths ? '<result_data>\n' + paths + '\n</result_data>' : ''}\n（已老化，仅保留路径）`
-    }
-    case 'edit_file':
-    case 'create_file': {
-      // 编辑/创建结果始终保留（AI 需要知道改了什么）
-      return inner
-    }
-    default: {
-      // 其他工具：保留 meta + 前 3 行
-      const preview = dataLines.slice(0, 3).join('\n')
-      return `${statusLine}${metaStr ? '\n' + metaStr : ''}\n${preview ? '<result_data>\n' + preview + '\n</result_data>' : ''}\n（已老化，保留前 3 行）`
-    }
+async function writeSessionSnapshot(): Promise<void> {
+  try {
+    const s = useAIStore.getState()
+    const convId = s.currentConversationId
+    const proj = useAppStore.getState().project
+    if (convId == null || !proj) return
+    const snapshot = s.messages
+      .filter((m) => !m.transient && m.status !== 'error')
+      .map((m) => ({
+        id: m.id,
+        role: m.role,
+        content: m.content,
+        createdAt: m.createdAt,
+        status: m.status,
+        ...(m.thinking ? { thinking: m.thinking } : {}),
+        ...(m.fcToolCalls ? { fcToolCalls: m.fcToolCalls } : {}),
+        ...(m.fcToolCallId ? { fcToolCallId: m.fcToolCallId } : {}),
+        ...(m.isToolResult ? { isToolResult: true, internal: true } : {}),
+        ...(m.internal && !m.isToolResult ? { internal: true } : {}),
+        ...(m.images?.length ? { images: m.images } : {}),
+      }))
+    const payload = JSON.stringify({
+      convId,
+      snapshotAt: new Date().toISOString(),
+      messageCount: snapshot.length,
+      messages: snapshot,
+    })
+    await proj.writeFile(`.zyctx/session-${convId}.json`, payload)
+  } catch {
+    // 写盘失败（只读目录/无项目/权限）：静默——离线恢复是兜底增强，不报错不重试
   }
 }
 
-function compressMessage(msg: LLMMessage, exemptArchived = false): LLMMessage {
-  // P1（2026-10，复盘二-1）：最近一条存档长消息豁免——调用方把该消息标为
-  // exempt 后原样返回，不做任何截断（保全文优先于保预算）
-  if (exemptArchived) return msg
-  // 对标 Trae：带 tool_calls 的 assistant 也参与压缩（三级压缩触发后）
-  // 原逻辑 return msg 导致 budget 超阈后的三级压缩对 tool_calls 完全无效，是 token 累积的根因之一
-  // 保留 tool_calls[].id 和 function.name 维持 OpenAI 配对，arguments 摘要化
-  // 注意：必须放在 !content 检查之前，因为 FC 模式下 tool_calls 消息 content 通常为 null
-  if (msg.tool_calls && msg.tool_calls.length > 0) {
-    const agedToolCalls = msg.tool_calls.map(tc => ageToolCall(tc, true))
-    const contentStr = msg.content ?? ''
-    const agedContent = contentStr.length > 80
-      ? contentStr.slice(0, 80) + '...[已压缩]'
-      : contentStr
-    return { ...msg, content: agedContent || null, tool_calls: agedToolCalls }
+/** P0-3 本地兜底：读取会话快照（loadConversation 网络失败时调用）。
+ *  返回 null = 无快照/读取失败（调用方走正常报错路径） */
+async function readSessionSnapshot(convId: number): Promise<ChatMessage[] | null> {
+  try {
+    const proj = useAppStore.getState().project
+    if (!proj) return null
+    const raw = await proj.readFile(`.zyctx/session-${convId}.json`)
+    const parsed = JSON.parse(raw) as { messages?: ChatMessage[] }
+    if (!parsed?.messages?.length) return null
+    // 快照字段即 ChatMessage 子集，直接透传（未知字段自动带上，向前兼容）
+    return parsed.messages.map((m) => ({ ...m, status: m.status === 'streaming' ? 'interrupted' : (m.status ?? 'done') }))
+  } catch {
+    return null
   }
-
-  if (!msg.content) return msg
-  const content = msg.content
-  // 根据对话模式调整压缩级别
-  const chatMode = useAIStore.getState().chatMode
-  const isNormal = chatMode === 'normal'
-
-  // 工具结果消息（role: 'tool' 或 role: 'user' 且含 <tool_results>）
-  if (msg.role === 'tool' || (msg.role === 'user' && content.includes('<tool_results>'))) {
-    // 不再对工具结果做激进压缩（丢弃 result_data 会导致 AI 反复重读文件形成死循环）
-    // normal 和 lossless 都保留 meta + 前 3 行内容，让 AI 能看到工具返回的关键信息
-    const compressed = compressToolResults(content)
-    if (compressed.length < content.length) {
-      return { ...msg, content: compressed }
-    }
-    return msg
-  }
-
-  // 普通用户消息：normal 截断到 300 字符，lossless 截断到 500 字符。
-  // 存档消息（archivedPath 有值，send 时 >800 字已落盘）：截断标记带路径——
-  // AI 可 read_file 随时恢复全文（对齐 Cursor 落盘引用 / Codex 用户请求豁免）。
-  // 无存档保持旧行为（纯截断不可恢复——渐进迁移，存量会话不受影响）
-  const userMaxLen = isNormal ? 300 : 500
-  if (msg.role === 'user' && content.length > userMaxLen) {
-    // P0 修复（2026-10，复盘二-1）：旧标记只是被动说明"原文已存档: 路径"，
-    // 实测 AI 会忽略它直接基于截断片段脑补原文（长剧本任务整章内容凭 300 字
-    // + 剧情记忆重建，还声称"已保存完整原文"）。改为前置强制指令：
-    // 把"必须先恢复原文"写成行动约束而非可选提示，显著性前置到截断内容之前。
-    const archiveNote = msg.archivedPath
-      ? `\n\n⚠️ [截断警告·强制指令] 本消息原文（${content.length} 字符）已被截断，下方仅剩前 ${userMaxLen} 字符。你在本条消息中看到的正文是残缺的——**在执行任何需要完整原文的操作前（写文件、传 storyboard script 参数、引用原文内容），必须先 read_file ${msg.archivedPath} 恢复全文**，禁止基于截断片段或记忆推断原文。`
-      : ''
-    return { ...msg, content: content.slice(0, userMaxLen) + `\n...(已压缩，原文 ${content.length} 字符)${archiveNote}` }
-  }
-
-  // assistant 消息：normal 保留首段 400 字符，lossless 保留 400 字符
-  const assistantMaxLen = isNormal ? 400 : 400
-  if (msg.role === 'assistant' && content.length > (isNormal ? 500 : 600)) {
-    const firstPara = content.split('\n\n')[0].slice(0, assistantMaxLen)
-    // 提取文本模式工具调用名称（FC 模式的已在上面 return）
-    const toolCallMatches = content.match(/<tool_call>[\s\S]*?<\/tool_call>/g) ?? []
-    const toolNames = toolCallMatches.map((tc) => {
-      const m = tc.match(/"tool"\s*:\s*"(\w+)"/)
-      return m ? m[1] : '?'
-    }).filter((n) => n !== '?')
-    const toolInfo = toolNames.length > 0 ? `\n[已调用工具: ${toolNames.join(', ')}]` : ''
-    return {
-      ...msg,
-      content: firstPara + toolInfo + '\n...(已压缩，原文 ' + content.length + ' 字符)',
-    }
-  }
-
-  return msg
-}
-
-/** normal 模式专用：只保留 meta 摘要，完全丢弃 result_data（最激进压缩） */
-function compressToolResultsAggressive(content: string): string {
-  return content.replace(/<tool_result\s+tool="(\w+)">([\s\S]*?)<\/tool_result>/g, (match, toolName, inner) => {
-    const metaMatch = inner.match(/<meta>(\{.*?\})<\/meta>/)
-    let metaSummary = ''
-    if (metaMatch) {
-      try {
-        const m = JSON.parse(metaMatch[1])
-        metaSummary = ` [${m.tool}: success=${m.success} target=${m.target} category=${m.category}` +
-          (m.err_code ? ` err=${m.err_code}` : '') +
-          (m.has_more ? ` has_more` : '') + ']'
-      } catch {
-        metaSummary = ''
-      }
-    }
-    return `<tool_result tool="${toolName}">${metaSummary}</tool_result>`
-  })
-}
-
-/** 压缩 <tool_results> 块：每个工具结果只保留 <meta> JSON 头 + 前 3 行可视化内容 */
-function compressToolResults(content: string): string {
-  // 匹配每个 <tool_result tool="xxx">...</tool_result> 块
-  return content.replace(/<tool_result\s+tool="(\w+)">([\s\S]*?)<\/tool_result>/g, (match, toolName, inner) => {
-    // 提取 <meta> JSON
-    const metaMatch = inner.match(/<meta>(\{.*?\})<\/meta>/)
-    let metaSummary = ''
-    if (metaMatch) {
-      try {
-        const m = JSON.parse(metaMatch[1])
-        metaSummary = ` [${m.tool}: success=${m.success} target=${m.target} category=${m.category}` +
-          (m.err_code ? ` err=${m.err_code}` : '') +
-          (m.has_more ? ` has_more` : '') + ']'
-      } catch {
-        metaSummary = ''
-      }
-    }
-
-    // 提取状态行（✅/❌ 消息）
-    const statusLine = inner.split('\n').find((l: string) => /^\s*[✅❌]/.test(l)) ?? ''
-
-    // 提取 result_data 前 8 行（跳过 meta 头行）— 对标 Trae：保留更多有效信息
-    const dataMatch = inner.match(/<result_data>\n([\s\S]*?)<\/result_data>/)
-    let preview = ''
-    if (dataMatch) {
-      const lines = dataMatch[1].split('\n').filter((l: string) => l && !l.startsWith('<meta>'))
-      preview = lines.slice(0, 8).join('\n')
-      if (lines.length > 8) {
-        preview += `\n...(已压缩，跳过 ${lines.length - 8} 行)`
-      }
-    }
-
-    return `<tool_result tool="${toolName}">${statusLine}${metaSummary}\n${preview ? '<result_data>\n' + preview + '\n</result_data>\n' : ''}</tool_result>`
-  })
-}
-
-/** 配对完整性校验：丢弃孤立的 tool 结果消息（无对应 assistant.tool_calls）
- * 对标后端 _serialize_openai_messages 的配对修复逻辑：
- * OpenAI API 要求每条 role=tool 消息必须紧跟一条带对应 tool_call_id 的 assistant.tool_calls，
- * 否则会报错。压缩/丢弃后可能产生孤立 tool 结果，此处统一兜底清理。 */
-function dropOrphanToolResults(messages: LLMMessage[]): LLMMessage[] {
-  const validCallIds = new Set<string>()
-  for (const m of messages) {
-    if (m.tool_calls) {
-      for (const tc of m.tool_calls) validCallIds.add(tc.id)
-    }
-  }
-  return messages.filter((m) => {
-    if (m.role === 'tool' && m.tool_call_id) {
-      return validCallIds.has(m.tool_call_id)
-    }
-    return true
-  })
 }
 
 /** ============ P0 auto-compact：LLM 结构化摘要（对标 Claude Code auto-compact / Trae Lakeview） ============
@@ -4650,8 +4867,10 @@ function dropOrphanToolResults(messages: LLMMessage[]): LLMMessage[] {
  *     前置注入，污染摘要指令，导致输出 <tool_call> 而非摘要文本；后端 `if payload.mode:` 对空串为 False）
  *  2. modelId 防御——selectedModelId 可能为 'custom'/'auto'/null，非数字直接降级不发起请求
  *  3. 失败详情日志——HTTP 错误码 + 响应体前 300 字符（原来 catch 吞掉错误无法定位根因）
- *  4. 502/503/504 网关故障重试 1 次——回测中摘要失败紧跟主流程"厂商临时故障重试"，属环境性故障 */
-export async function callLLMLightweight(prompt: string, systemPrompt: string, maxTokens = 800): Promise<string> {
+ *  4. 502/503/504 网关故障重试 1 次——回测中摘要失败紧跟主流程"厂商临时故障重试"，属环境性故障
+ *  P1-2（2026-11-01）：返回 { text, usage }——摘要调用计入任务预算
+ *  （此前漏计，长会话多次压缩的真实成本游离在预算外） */
+export async function callLLMLightweight(prompt: string, systemPrompt: string, maxTokens = 800): Promise<{ text: string; usage: { prompt_tokens: number; completion_tokens: number } | null }> {
   const token = useAuthStore.getState().token
   const modelId = useSettingsStore.getState().selectedModelId
   const settingsState = useSettingsStore.getState()
@@ -4662,14 +4881,14 @@ export async function callLLMLightweight(prompt: string, systemPrompt: string, m
       : null
   if (customModel && (!customModel.model || !customModel.baseUrl)) {
     debugLog('[P0/P1 摘要] 自定义模型配置不完整，跳过摘要降级占位符')
-    return ''
+    return { text: '', usage: null }
   }
   if (typeof modelId !== 'number' && !customModel) {
     debugLog(`[P0/P1 摘要] 模型 ID 无效（${String(modelId)}），跳过摘要降级占位符`)
-    return ''
+    return { text: '', usage: null }
   }
 
-  const attempt = async (): Promise<string> => {
+  const attempt = async (): Promise<{ text: string; usage: { prompt_tokens: number; completion_tokens: number } | null }> => {
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(), TIMEOUTS.SUMMARY_STREAM)
     try {
@@ -4713,6 +4932,8 @@ export async function callLLMLightweight(prompt: string, systemPrompt: string, m
       const decoder = new TextDecoder()
       let buffer = ''
       let out = ''
+      // P1-2：done 事件的 usage（后端 stream_chat 统一回传）
+      let usage: { prompt_tokens: number; completion_tokens: number } | null = null
       for (;;) {
         const { done, value } = await reader.read()
         if (done) break
@@ -4729,13 +4950,17 @@ export async function callLLMLightweight(prompt: string, systemPrompt: string, m
             // 流内错误：带出具体内容（原来被内层 catch 吞掉）
             if (json.error) throw new Error(`summary LLM 流错误: ${String(json.error).slice(0, 200)}`)
             if (json.content) out += json.content
+            // P1-2：捕获 done 事件的真实 usage（预算计入）
+            if (json.done && json.usage) {
+              usage = { prompt_tokens: json.usage.prompt_tokens ?? 0, completion_tokens: json.usage.completion_tokens ?? 0 }
+            }
           } catch (e) {
             // JSON 解析失败的心跳/分片忽略；流错误向上抛
             if ((e as Error).message.startsWith('summary LLM 流错误')) throw e
           }
         }
       }
-      return out.trim()
+      return { text: out.trim(), usage }
     } finally {
       clearTimeout(timer)
     }
@@ -4743,7 +4968,7 @@ export async function callLLMLightweight(prompt: string, systemPrompt: string, m
 
   try {
     const result = await attempt()
-    if (!result) debugLog('[P0/P1 摘要] LLM 返回空内容，降级占位符')
+    if (!result.text) debugLog('[P0/P1 摘要] LLM 返回空内容，降级占位符')
     return result
   } catch (e) {
     const errMsg = (e as Error).message
@@ -4755,261 +4980,18 @@ export async function callLLMLightweight(prompt: string, systemPrompt: string, m
         return await attempt()
       } catch (e2) {
         debugLog(`[P0/P1 摘要] 重试仍失败（降级）: ${(e2 as Error).message.slice(0, 200)}`)
-        return ''
+        return { text: '', usage: null }
       }
     }
     debugLog(`[P0/P1 摘要] 调用失败（降级）: ${errMsg.slice(0, 200)}`)
-    return ''
+    return { text: '', usage: null }
   }
-}
-
-const COMPACT_SUMMARY_SYSTEM = '你是 AI 编程助手的上下文压缩器。把输入的对话历史压缩为结构化摘要，供助手继续任务时参考。只输出摘要本身，格式：\n## 任务目标\n## 已完成\n## 关键发现（代码位置用 file:line）\n## 已修改文件\n## 待办/未决\n每节 1-3 行，总计不超过 400 字。保留事实（文件路径、行号、结论），不要复述原文。'
-
-/** P0：对将被丢弃的中间消息生成/滚动合并结构化摘要。
- *  增量合并：若 cache 已有摘要且覆盖部分消息，把旧摘要 + 新丢弃内容一起交给 LLM 滚动更新（避免重复摘要前缀）。
- *  返回摘要文本；失败返回 null（调用方降级用机械占位符）。 */
-async function summarizeDroppedMessages(dropped: LLMMessage[]): Promise<string | null> {
-  if (dropped.length === 0) return null
-  const convId = useAIStore.getState().currentConversationId
-  const prev = contextGuard.compactSummaryCache && contextGuard.compactSummaryCache.convId === convId ? contextGuard.compactSummaryCache : null
-  // 序列化丢弃消息（截断单条防超长）：content 保留前 1500 字符 + tool_calls 只留工具名
-  const parts = dropped.map((m) => {
-    const content = (m.content ?? '').slice(0, 1500)
-    const calls = m.tool_calls?.map((tc) => tc.function?.name ?? '').filter(Boolean).join(',') ?? ''
-    return `[${m.role}${calls ? `:${calls}` : ''}] ${content}`
-  })
-  const prevSummary = prev ? `\n\n【已有旧摘要（请滚动合并，保留仍有效的内容）】\n${prev.summary}` : ''
-  try {
-    const summary = await callLLMLightweight(
-      `【将被压缩丢弃的对话历史】\n${parts.join('\n\n')}${prevSummary}`,
-      COMPACT_SUMMARY_SYSTEM,
-    )
-    return summary || null
-  } catch {
-    return null
-  }
-}
-
-// ============ P1 工具结果 per-step 摘要（状态已收敛至 contextGuard.toolResultSummaries，P2-10） ============
-
-/** P1：对大工具结果消息后台生成摘要（主循环工具执行后调用，不 await） */
-function scheduleToolResultSummary(msg: ChatMessage): void {
-  if (contextGuard.toolResultSummaries.has(msg.id)) return
-  const content = msg.content ?? ''
-  if (content.length < 2000) return
-  // 内存上限保护：超 300 条删最早插入项（Map 迭代序 = 插入序）
-  if (contextGuard.toolResultSummaries.size > 300) {
-    const firstKey = contextGuard.toolResultSummaries.keys().next().value
-    if (firstKey !== undefined) contextGuard.toolResultSummaries.delete(firstKey)
-  }
-  // 保护名单：代码读取（<L 前缀）与编辑 diff 保持原文精确性
-  if (content.includes('<L ') || content.includes('<diff>')) return
-  contextGuard.toolResultSummaries.set(msg.id, '') // 先占位防重复调度
-  callLLMLightweight(
-    `【工具结果原文（前 4000 字符）】\n${content.slice(0, 4000)}`,
-    '你是工具输出压缩器。把输入的工具结果压缩为 2-3 行事实摘要：保留了什么信息、关键数据（路径/行号/数量/结论）。只输出摘要，不超过 150 字，末尾附"（原文已压缩）"。',
-    300,
-  ).then((summary) => {
-    if (summary) {
-      contextGuard.toolResultSummaries.set(msg.id, summary)
-    } else {
-      contextGuard.toolResultSummaries.delete(msg.id) // 失败移除占位，下轮可重试
-    }
-  }).catch(() => {
-    contextGuard.toolResultSummaries.delete(msg.id)
-  })
-}
-
-function buildLLMMessages(
-  allMessages: ChatMessage[],
-  systemContent: string,
-  maxTokens: number = 30000,
-  dynamicContext?: string,
-  /** P0 auto-compact 扩展：
-   *  collector：收集本轮被三级压缩丢弃的中间消息（主循环 dry-run 用，供 LLM 摘要）
-   *  silent：静默模式（dry-run 时跳过 contextCompacted toast，防止 UI 重复提示） */
-  opts?: { collector?: { dropped: LLMMessage[] }; silent?: boolean },
-): LLMMessage[] {
-  // 根据对话模式调整压缩策略
-  // P3.1 修复：TAIL_KEEP 6→12（normal）。旧值 6 意味着 AI 工作记忆仅约 1.5 个 ReAct 轮
-  // （一轮=assistant+tool 结果 2-4 条消息），出窗即老化占位——"AI 失忆重读"的机制来源。
-  // 窗口自适应（P10.1）后预算充足，12 条（约 3-4 轮）显著降低重读率；lossless 同步 12→20。
-  const chatMode = useAIStore.getState().chatMode
-  const TAIL_KEEP = chatMode === 'lossless' ? 20 : 12
-
-  const filtered: LLMMessage[] = []
-
-  for (const m of allMessages) {
-    // 跳过错误消息
-    if (m.status === 'error') continue
-    // 跳过工具状态消息（UI 专用，发给 LLM 会造成困惑）
-    if (m.isToolResult && m.role === 'assistant') continue
-    // 跳过空内容的 assistant 消息（但有 fcToolCalls 的保留）
-    if (m.role === 'assistant' && !m.content.trim() && !m.fcToolCalls) continue
-
-    // 过滤一次性 transient 执行指令消息（direction B 旧协议）。
-    // P0 修复（2026-09）：原条件 `m.internal && !content.includes('<tool_results>')` 会误杀
-    // 全部守卫事实注入（解析失败回传/空响应事实/token 预算/软上限/探索预算/同错复发指引）——
-    // 它们都是 internal user 消息且不含 <tool_results>，与旧执行指令无法区分，导致
-    // 注入后下一轮即被丢弃、守卫机制整体失效。现拆分为 transient 标记：事实注入
-    // 跨轮可见（internal=true, transient 不设），旧执行指令标 transient 后本轮即弃
-    if (m.transient && m.role === 'user') continue
-
-    const msg: LLMMessage = { role: m.role, content: m.content }
-    // M1 模板标签：user 消息中的 {{tpl:id}} 标记展开为模板全文+usage_hint。
-    // 只展开 user 消息（assistant 不会产生标记；工具结果含 "{{" 被前置 includes 检查跳过）
-    if (m.role === 'user' && m.content && m.content.includes('{{tpl:')) {
-      msg.content = expandTemplateTags(m.content, useAgentStore.getState().agentTemplates)
-    }
-    // w3-3 多模态：图片旁路透传（压缩/老化逻辑只操作 content 字符串，images 原样保留）
-    if (m.images && m.images.length > 0) {
-      msg.images = m.images
-    }
-    // 长输入存档路径透传（compressMessage 截断标记引用，AI 可 read_file 恢复）
-    if (m.archivedPath) {
-      msg.archivedPath = m.archivedPath
-    }
-    // P1 per-step 摘要：大工具结果隔轮降级为 LLM 摘要（Map 未命中/空串占位时保持原文）
-    if (m.isToolResult) {
-      const summarized = contextGuard.toolResultSummaries.get(m.id)
-      if (summarized) {
-        msg.content = `<tool_results>（已压缩）${summarized}</tool_results>`
-      }
-    }
-    if (m.fcToolCalls) {
-      msg.tool_calls = m.fcToolCalls
-      if (!m.content.trim()) msg.content = null
-    }
-    if (m.fcToolCallId) {
-      msg.tool_call_id = m.fcToolCallId
-    }
-    filtered.push(msg)
-  }
-
-  // 对标 Trae：主动工具结果老化（在 budget 检查前运行）
-  // 旧工具结果（不在最近 TAIL_KEEP 条消息内）按类型截断：
-  // - read_file 非常旧 → "[已读取 path, N 行]"（16000→20 token）
-  // - get_errors 非常旧 → "[检查通过]" 或 "[发现错误]"（2000→15 token）
-  // - run_command 非常旧 → 保留 exit_code + 最后 3 行
-  // - edit_file → 始终保留（AI 需要知道改了什么）
-  // 效果：10 轮后历史 ~5000-10000 token（而非 50000-70000）
-  const aged = ageToolResults(filtered, TAIL_KEEP)
-
-  const systemTokens = estimateTokens(systemContent) + estimateTokens(dynamicContext ?? '')
-  // P5 滑动窗口（对标 OpenDev）：超长会话（>100 条老化后消息）提前收紧 budget 触发压缩，
-  // 不等 token 超限——防止消息数无限增长拖慢每轮构建与推理（长上下文注意力稀释）
-  const baseBudget = maxTokens - systemTokens
-  const budget = aged.length > 100 ? Math.floor(baseBudget * 0.7) : baseBudget
-
-  // 使用老化后的消息计算 token（已截断旧工具结果 + 老化的 tool_calls arguments）
-  // 对标 Trae：token 估算必须包含 tool_calls.arguments，否则 budget 永不超阈，三级压缩永不触发
-  const totalTokens = aged.reduce((sum, m) => sum + estimateMessageTokens(m), 0)
-  if (totalTokens <= budget) {
-    return mergeConsecutiveMessages(aged, systemContent, dynamicContext)
-  }
-
-  // 阶段4-2: 超阈值 — 三级压缩（在老化基础上进一步压缩）
-  // 头部：第一条 user 消息始终保留（任务目标）
-  // 尾部：最近 TAIL_KEEP 条消息始终保留（当前工作上下文）
-  // 中间：压缩
-  const head: LLMMessage[] = []
-  let headEnd = 0
-  // 找到第一条 user 消息作为头部（从老化后的消息中查找）
-  for (let i = 0; i < aged.length; i++) {
-    if (aged[i].role === 'user' && !aged[i].tool_call_id) {
-      head.push(aged[i])
-      headEnd = i + 1
-      break
-    }
-  }
-
-  const tailStart = Math.max(headEnd, aged.length - TAIL_KEEP)
-  const tail = aged.slice(tailStart)
-  const middle = aged.slice(headEnd, tailStart)
-
-  // P1 修复（2026-10，复盘二-1）：最近一条存档长消息豁免压缩。
-  // 长文档/剧本任务的"当前工作对象"（最新一次 >800 字粘贴的原文）落在中间段时
-  // 被压到 300 字，AI 只能靠截断标记 + 剧情记忆脑补（实测整章原文被重建走样）。
-  // 头部豁免只保护第一条 user 消息，任务中途进来的长消息没有保护——
-  // 现豁免最近一条带 archivedPath 的 user 消息：保全文优先于保预算
-  //（原文存档可随时 read_file 恢复，豁免是为了免去 AI 的恢复成本与脑补风险）。
-  let lastArchivedIdx = -1
-  for (let i = middle.length - 1; i >= 0; i--) {
-    const m = middle[i] as LLMMessage & { archivedPath?: string }
-    if (m.role === 'user' && !m.tool_call_id && m.archivedPath) { lastArchivedIdx = i; break }
-  }
-  const exemptArchived = lastArchivedIdx >= 0 ? (middle[lastArchivedIdx] as LLMMessage & { archivedPath?: string }) : null
-
-  // 压缩中间消息（豁免消息原样保留）
-  const compressedMiddle = middle.map((m) => compressMessage(m, exemptArchived !== null && m === exemptArchived))
-
-  // 计算压缩后 token，若仍超阈值，则进一步丢弃最早的中间消息
-  let kept = [...head, ...compressedMiddle, ...tail]
-  let keptTokens = kept.reduce((sum, m) => sum + estimateMessageTokens(m), 0)
-
-  // 渐进式丢弃：从中间消息的头部开始丢弃，直到不超阈值或中间消息耗尽
-  // 对标后端 _serialize_openai_messages 的配对修复逻辑：
-  // 以 (assistant.tool_calls, tool.result) 为原子对——若丢弃的 assistant 消息有 tool_calls，
-  // 则其后对应的 tool 结果消息也一起丢弃，避免产生孤立的 tool 结果（OpenAI 要求 tool 结果必须紧跟带 tool_calls 的 assistant）
-  let dropIdx = 0
-  while (keptTokens > budget && dropIdx < compressedMiddle.length) {
-    const dropped = compressedMiddle[dropIdx]
-    keptTokens -= estimateMessageTokens(dropped)
-    // 若丢弃的 assistant 带 tool_calls，连带丢弃其后所有对应的 tool 结果消息（按 tool_call_id 匹配）
-    if (dropped.tool_calls && dropped.tool_calls.length > 0) {
-      const droppedCallIds = new Set(dropped.tool_calls.map((tc) => tc.id))
-      let j = dropIdx + 1
-      while (j < compressedMiddle.length && droppedCallIds.has(compressedMiddle[j].tool_call_id ?? '')) {
-        keptTokens -= estimateMessageTokens(compressedMiddle[j])
-        j++
-      }
-      dropIdx = j
-    } else {
-      dropIdx++
-    }
-  }
-
-  if (dropIdx > 0) {
-    const droppedMsgs = compressedMiddle.slice(0, dropIdx)
-    const droppedTool = droppedMsgs.filter((m) => m.role === 'tool' || (m.content ?? '').includes('<tool_results>')).length
-    const droppedUser = droppedMsgs.filter((m) => m.role === 'user' && !(m.content ?? '').includes('<tool_results>')).length
-    const droppedAssistant = droppedMsgs.filter((m) => m.role === 'assistant').length
-
-    // P0：把丢弃消息交给 collector（主循环异步生成 LLM 摘要）
-    if (opts?.collector) opts.collector.dropped = droppedMsgs
-
-    // P0：LLM 结构化摘要优先（cache 匹配当前会话时），机械占位符兜底
-    const compactCache = contextGuard.compactSummaryCache
-    const llmSummary = compactCache && compactCache.convId === useAIStore.getState().currentConversationId && compactCache.summary
-      ? compactCache.summary
-      : null
-    // 压缩后重注入包（对标 Claude Code compact 后白名单重注入）：
-    // 摘要只回答"发生过什么"，不回答"现在的工作对象是什么"——AI 压缩后仍要花 3-5 轮
-    // 重新 read_file/list_directory 找回工作现场，刚腾出的预算立刻被回灌吃掉（压缩→重读→再压缩震荡）。
-    // 系统确定性知道的（fileChanges 精确记录、currentPlan 实时状态）主动递给 AI，
-    // 替代其自发重新探索——每条都是硬事实，无脑补风险。
-    const reinject = buildCompactReinjection(5)
-    const summary: LLMMessage = {
-      role: 'system',
-      content: llmSummary
-        ? `[上下文摘要（auto-compact）] 以下早期消息（${droppedMsgs.length} 条：${droppedUser} 用户/${droppedAssistant} AI/${droppedTool} 工具结果）已压缩为此摘要，语义已保留，无需重读：\n\n${llmSummary}${reinject}`
-        : `[上下文摘要] 已省略 ${droppedMsgs.length} 条早期消息（${droppedUser} 条用户消息、${droppedAssistant} 条 AI 回复、${droppedTool} 条工具结果）。任务目标已保留在上方。请基于当前消息继续。${reinject}`,
-    }
-    kept = [...head, summary, ...compressedMiddle.slice(dropIdx), ...tail]
-    // P2-14 修复：压缩发生时通知用户（对标 TraeWork 上下文使用率可视化）
-    // 通过 store 临时标记，UI 层监听后显示 toast 提示
-    // P0：silent 模式（主循环 dry-run）跳过——正式 toast 由主循环摘要完成后统一发
-    if (!opts?.silent) {
-      useAIStore.setState({ contextCompacted: { droppedCount: droppedMsgs.length, timestamp: Date.now() } })
-    }
-  }
-
-  // 配对完整性校验：压缩/丢弃后可能产生孤立 tool 结果，统一兜底清理
-  return mergeConsecutiveMessages(dropOrphanToolResults(kept), systemContent, dynamicContext)
 }
 
 /** 压缩后重注入包（对标 Claude Code compact 后白名单重注入，见调用处注释）
  * 数据源全部为系统精确记录（useAppStore.fileChanges / currentPlan），零 LLM 参与、零脑补。
+ * P2-1：留驻 useAIStore（读 useAppStore/useAIStore 状态——依赖注入经 compressionEnv.buildReinjection
+ * 传入 compression.buildLLMMessages，本函数是注入的实现体）。
  * 返回以 \n 开头的重注入段；无可用信息时返回空串（不产生噪音段落） */
 function buildCompactReinjection(recentFilesLimit: number): string {
   const sections: string[] = []
@@ -5035,63 +5017,30 @@ function buildCompactReinjection(recentFilesLimit: number): string {
       if (pending.length) planLines.push(`  待办: ${pending.slice(0, 5).join('；')}${pending.length > 5 ? ' 等' : ''}`)
       sections.push('待办状态:\n' + planLines.join('\n'))
     }
+    // 3) 已读文件与区间索引（20261102 B2，对齐 Claude Code 结论性记忆 + Cursor 历史文件化）：
+    // compact 后"失忆"可精确续取——AI 知道每个文件看过哪几段（segments 数据源），
+    // 需要细节时 offset 续读而非全量重读。每文件一行，区间超 4 段截断，≤20 文件防膨胀
+    const files = useAIStore.getState().conversationContext.files
+    const readIndexLines: string[] = []
+    for (const [fpath, entry] of Object.entries(files)) {
+      if (readIndexLines.length >= 20) break
+      const segs = entry.segments
+      if (segs && segs.length > 0) {
+        const shown = segs.slice(0, 4).map((s) => `L${s.start + 1}-L${s.end}`).join('/')
+        const segStr = segs.length > 4 ? `${shown}/等${segs.length}段` : shown
+        readIndexLines.push(`  ${fpath}: 已看 ${segStr}`)
+      } else if (!entry.partial) {
+        readIndexLines.push(`  ${fpath}: 已全读（${entry.cachedLines ?? '?'} 行）`)
+      }
+    }
+    if (readIndexLines.length > 0) {
+      sections.push('已读文件与区间索引（需细节用 read_file offset 续读，禁止全量重读）:\n' + readIndexLines.join('\n'))
+    }
   } catch {
     // 重注入是增强项：数据源异常时静默退化为纯摘要（不阻塞压缩主流程）
     return ''
   }
   if (sections.length === 0) return ''
   return '\n\n── 压缩后自动重注入（以下为系统实时记录，可信，无需重新读取确认）──\n' + sections.join('\n')
-}
-
-/** 合并连续同角色消息，确保 user/assistant 交替（OpenAI API 要求）
- * 注意：tool 消息和带 tool_calls 的 assistant 消息独立存在，不参与合并
- * 优化2：dynamicContext 作为第二条 system 消息——稳定前缀可被 prompt caching 复用 */
-function mergeConsecutiveMessages(messages: LLMMessage[], systemContent: string, dynamicContext?: string): LLMMessage[] {
-  const merged: LLMMessage[] = [{ role: 'system', content: systemContent }]
-  // 动态上下文作为第二条 system 消息（不缓存，但不影响第一条的缓存命中）
-  if (dynamicContext) {
-    merged.push({ role: 'system', content: dynamicContext })
-  }
-  for (const msg of messages) {
-    if (msg.role === 'system') {
-      // 系统摘要消息直接插入（不合并）
-      merged.push(msg)
-      continue
-    }
-    // tool 消息和带 tool_calls 的消息独立存在，不参与合并
-    if (msg.role === 'tool' || msg.tool_calls) {
-      merged.push(msg)
-      continue
-    }
-    const last = merged[merged.length - 1]
-    // msg.role 此处已收窄为 'user' | 'assistant'（'system'/'tool' 在上方分支已 continue），
-    // 故 last.role === 'system' 时 msg.role === last.role 必为 false，无需再判 last.role !== 'system'
-    if (msg.role === last.role && !last.tool_calls) {
-      last.content = (last.content ?? '') + '\n\n' + (msg.content ?? '')
-    } else {
-      merged.push(msg)
-    }
-  }
-  return merged
-}
-
-/** 从回复中解析计划小节（对标 Trae：优先靠 todo_write 工具，正则仅作回退）
- * 兼容多种标题写法：## 计划 / ## 步骤 / ## Steps / ## 方案 / ## 执行计划
- */
-function parsePlan(text: string): PlanItem[] | null {
-  const match = text.match(/##\s*(?:计[划划]|步[骤骤]|Steps?|方案|执行计划|Implementation\s+Plan)[\s\S]*?(?=\n##\s|$)/i)
-  if (!match) return null
-  const lines = match[0]
-    .split('\n')
-    .slice(1)
-    .map((l) => l.trim())
-    // 兼容三种列表格式：- / * / 数字.
-    .filter((l) => /^([-*]\s+)|(\d+[.)]\s+)/.test(l))
-  if (lines.length === 0) return null
-  return lines.map((l, i) => ({
-    id: `plan-${i}`,
-    text: l.replace(/^([-*]|\d+[.)])\s+/, ''),
-    done: false,
-  }))
 }
 

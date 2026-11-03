@@ -14,7 +14,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, ChevronDown, ImagePlus, Loader2, Plus, Trash2, X } from 'lucide-react'
-import { useAgentStore, agentFigureView, AGENT_FIGURES, DEFAULT_AGENT_AVATARS, TOOL_GROUPS, type AgentItem, type AgentDraft } from '@/store/useAgentStore'
+import { useAgentStore, agentFigureView, AGENT_FIGURES, DEFAULT_AGENT_AVATARS, TOOL_GROUPS, TOOL_META, type AgentItem, type AgentDraft } from '@/store/useAgentStore'
 import { useAIStore } from '@/store/useAIStore'
 import { useDialogStore } from '@/store/useDialogStore'
 import { useSettingsStore } from '@/store/useSettingsStore'
@@ -22,36 +22,12 @@ import { useAuthStore } from '@/store/useAuthStore'
 import { API_BASE_URL } from '@/config/app'
 import { AgentTplManager } from './AgentTplManager'
 import { Tooltip } from '@/components/Tooltip'
+import { fetchLocalMcpServers } from '@/lib/mcpLocal'
 
 /** 头像直接展示的最大数量，超出折叠 */
 const MAX_VISIBLE = 9
 
 const SVG_CHOICES = Object.keys(DEFAULT_AGENT_AVATARS)
-
-/** 工具名 → 中文标签（细选面板显示用；与 admin 后台工具目录同源） */
-const TOOL_LABELS: Record<string, string> = {
-  // 文件操作
-  create_file: '创建文件', edit_file: '编辑文件', read_file: '读取文件', delete_file: '删除文件',
-  list_directory: '列出目录', search_codebase: '代码库搜索', search_files: '文件名搜索', research: '探索隔离',
-  // 终端
-  run_command: '执行命令', terminal_run: 'AI 终端节点', read_terminal: '读取终端', get_errors: '获取错误', git_changes: 'Git 变更',
-  // 浏览器
-  browser_navigate: '打开网页', browser_snapshot: '页面快照', browser_click: '点击元素', browser_type: '输入文本',
-  browser_scroll: '滚动页面', browser_wait: '等待', read_browser: '读取页面', browser_press: '键盘按键',
-  browser_back: '后退', browser_forward: '前进', browser_upload: '上传文件',
-  // 交互与规划
-  todo_write: '待办列表', ask_user: '向用户提问', query_logs: '查询日志',
-  // 联网与办公
-  web_search: '联网搜索', parse_document: '文档解析', generate_chart: '生成图表', create_ppt: '生成 PPT',
-  create_docx: '生成 Word', create_excel: '生成 Excel', create_mindmap: '生成思维导图',
-  edit_document: '编辑文档', convert_document: '文档转换',
-  // 画布工作流
-  canvas_get_snapshot: '画布快照', canvas_add_node: '添加节点', canvas_add_nodes: '批量添加节点',
-  canvas_update_node: '更新节点', canvas_delete_node: '删除节点', canvas_connect: '连接节点',
-  canvas_execute: '执行画布', canvas_apply_template: '应用模板', canvas_script_to_storyboard: '剧本分镜',
-  // 智能体与记忆
-  call_agent: '调用子 Agent', memory: '用户记忆',
-}
 
 /** 头像视图（导出复用：ChatDock @agent 菜单/固定标签也用同一渲染）
  *  R71：zy: 内置 key 用 3D 形象图做头像（object-top 裁脸部特写）；上传图片/emoji 回退原头像渲染 */
@@ -393,7 +369,9 @@ function toolsFromChecked(checked: ToolChecked): string[] | null {
 }
 
 /** Agent 编辑弹窗（导出复用：设置页「我的 Agents」也用同一弹窗——
- *  2026-10 UI 反馈：两处编辑入口必须同一形态/同一字段集） */
+ *  2026-10 UI 反馈：两处编辑入口必须同一形态/同一字段集）
+ *  2026-10-30 排版（心智模型）：左栏「它是谁」（身份/形象/人设），
+ *  右栏「它能做什么」（工具+MCP / 专属模板 / 模型）——能力配置聚在右侧一列。 */
 export function AgentEditModal({ target, onClose }: { target: AgentItem | 'new'; onClose: () => void }) {
   const isNew = target === 'new'
   const serverModels = useSettingsStore((s) => s.serverModels)
@@ -401,13 +379,14 @@ export function AgentEditModal({ target, onClose }: { target: AgentItem | 'new';
   const updateAgent = useAgentStore((s) => s.updateAgent)
   const deleteAgent = useAgentStore((s) => s.deleteAgent)
   const [draft, setDraft] = useState<AgentDraft>(() => isNew
-    ? { name: '', job_title: '', description: '', system_prompt: '', enabled_tools: null, model_id: null, mode: 'canvas', icon: 'zy:xiaozi' }
+    ? { name: '', job_title: '', description: '', system_prompt: '', enabled_tools: null, allowed_mcp: null, model_id: null, mode: 'canvas', icon: 'zy:xiaozi' }
     : {
         name: target.name,
         job_title: target.job_title ?? '',
         description: target.description ?? '',
         system_prompt: target.system_prompt ?? '',
         enabled_tools: target.enabled_tools,
+        allowed_mcp: target.allowed_mcp,
         model_id: target.model_id,
         mode: target.mode || 'canvas',
         icon: target.icon || target.avatar || 'zy:xiaozi',
@@ -421,6 +400,22 @@ export function AgentEditModal({ target, onClose }: { target: AgentItem | 'new';
   const [uploading, setUploading] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
+
+  // 2026-10-30 MCP 白名单：启用中的 MCP 服务器列表（编辑弹窗勾选用；60s 缓存，静默失败为空）
+  const [mcpServers, setMcpServers] = useState<Array<{ id: number; name: string; description: string | null }>>([])
+  /** MCP 勾选状态：null = 继承全部（默认），Set = 白名单（空集=全禁） */
+  const [mcpChecked, setMcpChecked] = useState<Set<string> | null>(() => {
+    if (isNew) return null
+    const list = (target as AgentItem).allowed_mcp
+    return list == null ? null : new Set(list)
+  })
+  useEffect(() => {
+    let cancelled = false
+    void fetchLocalMcpServers().then((servers) => {
+      if (!cancelled) setMcpServers(servers.filter((s) => s.enabled).map((s) => ({ id: s.id, name: s.name, description: s.description })))
+    })
+    return () => { cancelled = true }
+  }, [])
 
   const set = (patch: Partial<AgentDraft>) => setDraft((d) => ({ ...d, ...patch }))
   const toolsCount = useMemo(() => TOOL_GROUPS.reduce((n, g) => n + (checked[g.key]?.size ?? 0), 0), [checked])
@@ -471,7 +466,12 @@ export function AgentEditModal({ target, onClose }: { target: AgentItem | 'new';
   const save = async () => {
     if (!draft.name.trim()) return
     setSaving(true)
-    const payload: AgentDraft = { ...draft, enabled_tools: toolsFromChecked(checked) }
+    const payload: AgentDraft = {
+      ...draft,
+      enabled_tools: toolsFromChecked(checked),
+      // MCP 白名单：null = 继承全部（不设限制）；Set → 数组（空数组 = 全禁 MCP）
+      allowed_mcp: mcpChecked == null ? null : Array.from(mcpChecked),
+    }
     const r = isNew ? await createAgent(payload) : await updateAgent((target as AgentItem).id, payload)
     setSaving(false)
     if (r) onClose()
@@ -494,11 +494,307 @@ export function AgentEditModal({ target, onClose }: { target: AgentItem | 'new';
   const modal = (
     <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]" onClick={onClose}>
       <div
-        className="flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-zy-border bg-zy-bg-elev shadow-overlay"
+        // 左右分栏（2026-10-30 用户需求）：左=基础信息（身份/形象/模型/人设/模板），
+        // 右=可用工具（组列表+悬停气泡）；桌面宽弹窗 max-w-3xl，窄窗 flex-col 回退单栏
+        className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-zy-border bg-zy-bg-elev shadow-overlay max-md:hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* 顶部：标题行 + 名称/职位/描述输入（R71：不再用形象大图做背景，
-            形象只在下方「虚拟形象」选择区展示） */}
+        {/* 顶部标题行 */}
+        <div className="relative shrink-0 border-b border-zy-border px-4 py-3">
+          <button onClick={onClose} className="absolute right-3 top-3 z-10 flex h-6 w-6 items-center justify-center rounded-full text-zy-text-dim transition-colors hover:bg-zy-bg-soft hover:text-zy-text">
+            <X className="h-3.5 w-3.5" />
+          </button>
+          <div className="text-sm font-semibold text-zy-text">{isNew ? '新建智能体' : '编辑智能体'}</div>
+        </div>
+
+        {/* 左右主体：左栏滚动（基础信息），右栏滚动（工具） */}
+        <div className="flex min-h-0 flex-1">
+          {/* ── 左栏：身份与设定 ── */}
+          <div className="flex w-1/2 min-w-0 flex-col border-r border-zy-border">
+            <div className="flex-1 space-y-4 overflow-y-auto px-4 py-4">
+              {/* 名称 / 职位 */}
+              <div className="flex flex-wrap items-end gap-2">
+                <label className="flex min-w-0 flex-1 flex-col gap-1">
+                  <span className="text-[10px] text-zy-text-dim">名称</span>
+                  <input
+                    value={draft.name}
+                    onChange={(e) => set({ name: e.target.value })}
+                    placeholder="Agent 名称"
+                    className="rounded-md border border-zy-border bg-zy-bg-soft px-2 py-1.5 text-sm font-semibold text-zy-text placeholder:font-normal placeholder:text-zy-text-dim focus:border-zy-accent/60 focus:outline-none"
+                  />
+                </label>
+                <label className="flex w-32 flex-col gap-1">
+                  <span className="text-[10px] text-zy-text-dim">职位</span>
+                  <input
+                    value={draft.job_title}
+                    onChange={(e) => set({ job_title: e.target.value })}
+                    placeholder="如：秘书"
+                    className="rounded-md border border-zy-border bg-zy-bg-soft px-2 py-1.5 text-xs text-zy-text focus:border-zy-accent/60 focus:outline-none"
+                  />
+                </label>
+              </div>
+              {/* 描述 */}
+              <label className="flex flex-col gap-1">
+                <span className="text-[10px] text-zy-text-dim">描述</span>
+                <input
+                  value={draft.description}
+                  onChange={(e) => set({ description: e.target.value })}
+                  placeholder="一句话说明擅长什么（如：文档与表格操作）"
+                  className="rounded-md border border-zy-border bg-zy-bg-soft px-2 py-1.5 text-xs text-zy-text-soft placeholder:text-zy-text-dim focus:border-zy-accent/60 focus:outline-none"
+                />
+              </label>
+
+              {/* 形象选择：内置 3D 形象 / 上传图片 / 自定义字符 */}
+              <div>
+                <div className="mb-1.5 text-xs font-medium text-zy-text-soft">虚拟形象</div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {SVG_CHOICES.map((key) => (
+                    <Tooltip key={key} label="内置 3D 虚拟形象">
+                      <button
+                        onClick={() => set({ icon: key })}
+                        className={`overflow-hidden rounded-lg border transition-all ${
+                          draft.icon === key ? 'border-zy-accent ring-2 ring-zy-accent/30' : 'border-zy-border hover:border-zy-accent/40'
+                        }`}
+                      >
+                        <img src={AGENT_FIGURES[key] ?? DEFAULT_AGENT_AVATARS[key]} alt="" className="h-12 w-12 object-cover object-top" />
+                      </button>
+                    </Tooltip>
+                  ))}
+                  <Tooltip label="上传图片作为头像（png/jpg/webp/svg，≤2MB）">
+                    <button
+                      onClick={() => fileInputRef.current?.click()}
+                      disabled={uploading}
+                      className="flex h-12 items-center gap-1 rounded-lg border border-dashed border-zy-border px-2.5 text-[11px] text-zy-text-dim transition-colors hover:border-zy-accent/60 hover:text-zy-accent disabled:opacity-50"
+                    >
+                      {uploading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ImagePlus className="h-3.5 w-3.5" />}
+                      上传图片
+                    </button>
+                  </Tooltip>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".png,.jpg,.jpeg,.webp,.gif,.svg,image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0]
+                      if (f) void uploadAvatar(f)
+                      e.target.value = ''
+                    }}
+                  />
+                  <input
+                    value={draft.icon}
+                    onChange={(e) => set({ icon: e.target.value })}
+                    className="h-8 w-24 rounded-md border border-zy-border bg-zy-bg-soft px-1.5 text-center text-xs text-zy-text focus:border-zy-accent/50 focus:outline-none"
+                    title="自定义：内置形象 key（zy:xxx）/ 上传路径 / emoji / 首字"
+                  />
+                </div>
+              </div>
+
+              {/* 人设（左栏收尾：它是谁的核心） */}
+              <div>
+                <div className="mb-1.5 text-xs font-medium text-zy-text-soft">人设（system prompt）</div>
+                <textarea
+                  value={draft.system_prompt}
+                  onChange={(e) => set({ system_prompt: e.target.value })}
+                  placeholder="这个 agent 的角色设定、行为准则、擅长领域……"
+                  rows={8}
+                  className="w-full resize-y rounded-md border border-zy-border-soft bg-zy-bg-soft px-2 py-1.5 text-xs text-zy-text focus:border-zy-accent/50 focus:outline-none"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* ── 右栏：可用工具（组头三态勾选 + 展开细选，单工具悬停气泡） ── */}
+          <div className="flex w-1/2 min-w-0 flex-col">
+            <div className="flex-1 space-y-4 overflow-y-auto px-4 py-4">
+              <div>
+                <div className="mb-1.5 flex items-baseline justify-between">
+                  <span className="text-xs font-medium text-zy-text-soft">可用工具</span>
+                  <span className="text-[10px] text-zy-text-dim">{anyTool ? `已选 ${toolsCount} / ${allToolsCount}` : '不选 = 不可用任何工具'}</span>
+                </div>
+                <div className="flex flex-col gap-1 rounded-md border border-zy-border-soft bg-zy-bg-soft p-1">
+                  {TOOL_GROUPS.map((g) => {
+                    const sel = checked[g.key] ?? new Set()
+                    const all = sel.size === g.tools.length
+                    const partial = sel.size > 0 && !all
+                    const open = expandedGroup === g.key
+                    return (
+                      <div key={g.key} className="rounded-md bg-zy-bg-elev/60">
+                        <div className="flex items-center gap-1.5 px-1.5 py-1">
+                          <input
+                            type="checkbox"
+                            checked={all}
+                            ref={(el) => {
+                              // 半选态（部分勾选）
+                              if (el) el.indeterminate = partial
+                            }}
+                            onChange={(e) => toggleGroup(g.key, e.target.checked)}
+                            className="h-3.5 w-3.5 shrink-0 accent-zy-accent"
+                            aria-label={g.label}
+                          />
+                          <Tooltip label="展开选择具体工具" className="flex min-w-0 flex-1">
+                            <button
+                              type="button"
+                              onClick={() => setExpandedGroup((k) => (k === g.key ? null : g.key))}
+                              className="flex w-full items-center gap-1.5 text-left"
+                            >
+                              <span className="min-w-0 flex-1">
+                                <span className="block truncate text-xs text-zy-text">{g.label}</span>
+                                <span className="block truncate text-[10px] text-zy-text-dim">{g.desc}</span>
+                              </span>
+                              <span className={`shrink-0 rounded px-1 text-[10px] tabular-nums ${partial ? 'bg-zy-accent/15 text-zy-accent' : sel.size ? 'text-zy-text-dim' : 'text-zy-text-dim/60'}`}>
+                                {sel.size}/{g.tools.length}
+                              </span>
+                              <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-zy-text-dim transition-transform ${open ? 'rotate-180' : ''}`} />
+                            </button>
+                          </Tooltip>
+                        </div>
+                        {open && (
+                          <div className="flex flex-col gap-0.5 border-t border-zy-border-soft px-2 pb-1.5 pt-1.5">
+                            {g.tools.map((t) => {
+                              const meta = TOOL_META[t]
+                              return (
+                                <label key={t} className="flex cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-[11px] text-zy-text-soft transition-colors hover:bg-zy-bg-soft hover:text-zy-text">
+                                  <input
+                                    type="checkbox"
+                                    checked={sel.has(t)}
+                                    onChange={() => toggleTool(g.key, t)}
+                                    className="h-3 w-3 accent-zy-accent"
+                                  />
+                                  <Tooltip label={meta?.desc ?? '暂无说明'} className="min-w-0 flex-1">
+                                    <span className="block truncate">{meta?.label ?? t}</span>
+                                  </Tooltip>
+                                </label>
+                              )
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+                <div className="mt-1 text-[10px] text-zy-text-dim">全选 = 继承全部工具（不设白名单）；展开组可细选具体工具。</div>
+              </div>
+
+              {/* MCP 扩展工具（2026-10-30 白名单：按服务器粒度勾选） */}
+              <div>
+                <div className="mb-1.5 flex items-baseline justify-between">
+                  <span className="text-xs font-medium text-zy-text-soft">MCP 扩展工具</span>
+                  <span className="text-[10px] text-zy-text-dim">
+                    {mcpChecked == null ? '全部（默认）' : `已选 ${mcpChecked.size} / ${mcpServers.length}`}
+                  </span>
+                </div>
+                {mcpServers.length === 0 ? (
+                  <div className="rounded-md border border-dashed border-zy-border-soft px-2 py-2 text-[11px] text-zy-text-dim">
+                    暂无已启用的 MCP 服务器（在 设置 → MCP 服务器 安装后可在此授权）
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-0.5 rounded-md border border-zy-border-soft bg-zy-bg-soft p-1">
+                    {/* 继承全部（默认）开关：勾 = 白名单模式，不勾 = 全部 */}
+                    <label className="flex cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-[10px] text-zy-text-dim">
+                      <input
+                        type="checkbox"
+                        checked={mcpChecked != null}
+                        onChange={(e) => setMcpChecked(e.target.checked ? new Set(mcpServers.map((s) => s.name)) : null)}
+                        className="h-3 w-3 accent-zy-accent"
+                      />
+                      <span>自定义授权（不勾 = 此智能体可用全部 MCP 服务器）</span>
+                    </label>
+                    {mcpChecked != null && (
+                      <div className="flex flex-col gap-0.5 border-t border-zy-border-soft px-1 pt-1">
+                        {mcpServers.map((s) => (
+                          <Tooltip key={s.id} label={s.description ?? '外部 MCP 服务器'} className="flex">
+                            <label className="flex w-full cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-[11px] text-zy-text-soft transition-colors hover:bg-zy-bg-soft hover:text-zy-text">
+                              <input
+                                type="checkbox"
+                                checked={mcpChecked.has(s.name)}
+                                onChange={() => {
+                                  setMcpChecked((prev) => {
+                                    if (!prev) return prev
+                                    const next = new Set(prev)
+                                    if (next.has(s.name)) next.delete(s.name)
+                                    else next.add(s.name)
+                                    return next
+                                  })
+                                }}
+                                className="h-3 w-3 accent-zy-accent"
+                              />
+                              <span className="min-w-0 flex-1 truncate">{s.name}</span>
+                            </label>
+                          </Tooltip>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* M1 模板标签：专属模板管理（@此 Agent 后 # 菜单可选） */}
+              <div className="rounded-lg border border-zy-border-soft bg-zy-bg-soft/50 p-3">
+                <AgentTplManager
+                  linkedIds={draft.default_template_ids ?? []}
+                  onLinkedIdsChange={(ids) => set({ default_template_ids: ids })}
+                />
+              </div>
+
+              {/* 模型（次要配置，右栏底部） */}
+              <div>
+                <div className="mb-1.5 text-xs font-medium text-zy-text-soft">模型</div>
+                <select
+                  value={draft.model_id ?? ''}
+                  onChange={(e) => set({ model_id: e.target.value ? Number(e.target.value) : null })}
+                  className="w-full rounded-md border border-zy-border-soft bg-zy-bg-soft px-2 py-1.5 text-xs text-zy-text focus:border-zy-accent/50 focus:outline-none"
+                >
+                  <option value="">沿用当前对话模型</option>
+                  {serverModels
+                    .filter((m) => !m.model_type || m.model_type === 'chat')
+                    .map((m) => (
+                      <option key={m.id} value={m.id}>{m.name}</option>
+                    ))}
+                </select>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center justify-between border-t border-zy-border px-4 py-3">
+          <div>
+            {!isNew && (
+              confirmDelete ? (
+                <div className="flex items-center gap-2">
+                  <span className="text-xs text-zy-danger">确认删除？</span>
+                  <button onClick={remove} disabled={saving} className="rounded-md border border-zy-danger/60 bg-zy-danger/10 px-2 py-1 text-xs text-zy-danger transition-colors hover:bg-zy-danger/20">删除</button>
+                  <button onClick={() => setConfirmDelete(false)} className="rounded-md border border-zy-border px-2 py-1 text-xs text-zy-text-dim">取消</button>
+                </div>
+              ) : (
+                <button
+                  onClick={() => setConfirmDelete(true)}
+                  className="flex items-center gap-1 text-xs text-zy-text-dim transition-colors hover:text-zy-danger"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />删除
+                </button>
+              )
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button onClick={onClose} className="rounded-md border border-zy-border px-3 py-1.5 text-xs text-zy-text-soft transition-colors hover:text-zy-text">取消</button>
+            <button
+              onClick={save}
+              disabled={saving || !draft.name.trim()}
+              className="flex items-center gap-1.5 rounded-md bg-zy-accent px-3 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+            >
+              {saving && <Loader2 className="h-3 w-3 animate-spin" />}
+              {isNew ? '创建' : '保存'}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* 窄窗回退：单栏纵向（同内容 max-w-lg 紧凑版；md 以下左右布局放不下） */}
+      <div
+        className="flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-zy-border bg-zy-bg-elev shadow-overlay md:hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="relative shrink-0 border-b border-zy-border px-4 pb-3 pt-3">
           <button onClick={onClose} className="absolute right-3 top-3 z-10 flex h-6 w-6 items-center justify-center rounded-full text-zy-text-dim transition-colors hover:bg-zy-bg-soft hover:text-zy-text">
             <X className="h-3.5 w-3.5" />
@@ -536,8 +832,6 @@ export function AgentEditModal({ target, onClose }: { target: AgentItem | 'new';
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto px-4 py-4">
-
-          {/* 形象选择：内置 3D 形象（上半身）/ 上传图片 / 自定义字符 */}
           <div>
             <div className="mb-1.5 text-xs font-medium text-zy-text-soft">虚拟形象</div>
             <div className="flex flex-wrap items-center gap-1.5">
@@ -583,7 +877,6 @@ export function AgentEditModal({ target, onClose }: { target: AgentItem | 'new';
             </div>
           </div>
 
-          {/* 可用工具：组头（三态勾选 + 计数）点右侧箭头展开单工具细选（R71 对齐后台交互） */}
           <div>
             <div className="mb-1.5 flex items-baseline justify-between">
               <span className="text-xs font-medium text-zy-text-soft">可用工具</span>
@@ -602,7 +895,6 @@ export function AgentEditModal({ target, onClose }: { target: AgentItem | 'new';
                         type="checkbox"
                         checked={all}
                         ref={(el) => {
-                          // 半选态（部分勾选）
                           if (el) el.indeterminate = partial
                         }}
                         onChange={(e) => toggleGroup(g.key, e.target.checked)}
@@ -627,18 +919,23 @@ export function AgentEditModal({ target, onClose }: { target: AgentItem | 'new';
                       </Tooltip>
                     </div>
                     {open && (
-                      <div className="flex flex-wrap gap-x-3 gap-y-1 border-t border-zy-border-soft px-3 pb-1.5 pt-1.5">
-                        {g.tools.map((t) => (
-                          <label key={t} className="flex cursor-pointer items-center gap-1 text-[11px] text-zy-text-soft transition-colors hover:text-zy-text">
-                            <input
-                              type="checkbox"
-                              checked={sel.has(t)}
-                              onChange={() => toggleTool(g.key, t)}
-                              className="h-3 w-3 accent-zy-accent"
-                            />
-                            {TOOL_LABELS[t] ?? t}
-                          </label>
-                        ))}
+                      <div className="flex flex-col gap-0.5 border-t border-zy-border-soft px-2 pb-1.5 pt-1.5">
+                        {g.tools.map((t) => {
+                          const meta = TOOL_META[t]
+                          return (
+                            <label key={t} className="flex cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-[11px] text-zy-text-soft transition-colors hover:bg-zy-bg-soft hover:text-zy-text">
+                              <input
+                                type="checkbox"
+                                checked={sel.has(t)}
+                                onChange={() => toggleTool(g.key, t)}
+                                className="h-3 w-3 accent-zy-accent"
+                              />
+                              <Tooltip label={meta?.desc ?? '暂无说明'} className="min-w-0 flex-1">
+                                <span className="block truncate">{meta?.label ?? t}</span>
+                              </Tooltip>
+                            </label>
+                          )
+                        })}
                       </div>
                     )}
                   </div>
@@ -648,7 +945,56 @@ export function AgentEditModal({ target, onClose }: { target: AgentItem | 'new';
             <div className="mt-1 text-[10px] text-zy-text-dim">全选 = 继承全部工具（不设白名单）；展开组可细选具体工具。</div>
           </div>
 
-          {/* 模型 */}
+          {/* MCP 扩展工具（窄屏版，同宽屏逻辑） */}
+          <div>
+            <div className="mb-1.5 flex items-baseline justify-between">
+              <span className="text-xs font-medium text-zy-text-soft">MCP 扩展工具</span>
+              <span className="text-[10px] text-zy-text-dim">
+                {mcpChecked == null ? '全部（默认）' : `已选 ${mcpChecked.size} / ${mcpServers.length}`}
+              </span>
+            </div>
+            {mcpServers.length === 0 ? (
+              <div className="rounded-md border border-dashed border-zy-border-soft px-2 py-2 text-[11px] text-zy-text-dim">
+                暂无已启用的 MCP 服务器（在 设置 → MCP 服务器 安装后可在此授权）
+              </div>
+            ) : (
+              <div className="flex flex-col gap-0.5 rounded-md border border-zy-border-soft bg-zy-bg-soft p-1">
+                <label className="flex cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-[10px] text-zy-text-dim">
+                  <input
+                    type="checkbox"
+                    checked={mcpChecked != null}
+                    onChange={(e) => setMcpChecked(e.target.checked ? new Set(mcpServers.map((s) => s.name)) : null)}
+                    className="h-3 w-3 accent-zy-accent"
+                  />
+                  <span>自定义授权（不勾 = 此智能体可用全部 MCP 服务器）</span>
+                </label>
+                {mcpChecked != null && (
+                  <div className="flex flex-col gap-0.5 border-t border-zy-border-soft px-1 pt-1">
+                    {mcpServers.map((s) => (
+                      <label key={s.id} className="flex w-full cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-[11px] text-zy-text-soft transition-colors hover:bg-zy-bg-soft hover:text-zy-text">
+                        <input
+                          type="checkbox"
+                          checked={mcpChecked.has(s.name)}
+                          onChange={() => {
+                            setMcpChecked((prev) => {
+                              if (!prev) return prev
+                              const next = new Set(prev)
+                              if (next.has(s.name)) next.delete(s.name)
+                              else next.add(s.name)
+                              return next
+                            })
+                          }}
+                          className="h-3 w-3 accent-zy-accent"
+                        />
+                        <span className="min-w-0 flex-1 truncate">{s.name}</span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
           <div>
             <div className="mb-1.5 text-xs font-medium text-zy-text-soft">模型</div>
             <select
@@ -665,7 +1011,6 @@ export function AgentEditModal({ target, onClose }: { target: AgentItem | 'new';
             </select>
           </div>
 
-          {/* 人设 */}
           <div>
             <div className="mb-1.5 text-xs font-medium text-zy-text-soft">人设（system prompt）</div>
             <textarea
@@ -677,8 +1022,6 @@ export function AgentEditModal({ target, onClose }: { target: AgentItem | 'new';
             />
           </div>
 
-          {/* M1 模板标签：专属模板管理（@此 Agent 后 # 菜单可选）——
-              与设置页 AgentForm 共用 AgentTplManager 组件 */}
           <div className="rounded-lg border border-zy-border-soft bg-zy-bg-soft/50 p-3">
             <AgentTplManager
               linkedIds={draft.default_template_ids ?? []}
@@ -687,7 +1030,7 @@ export function AgentEditModal({ target, onClose }: { target: AgentItem | 'new';
           </div>
         </div>
 
-        <div className="flex items-center justify-between border-t border-zy-border px-4 py-3">
+        <div className="flex shrink-0 items-center justify-between border-t border-zy-border px-4 py-3">
           <div>
             {!isNew && (
               confirmDelete ? (

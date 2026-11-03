@@ -1,7 +1,7 @@
 import { useRef, useState, useMemo, useEffect, forwardRef, useImperativeHandle } from 'react'
-import { X, Settings, Key, Palette, Shield, Plug, Bot, Brain, Plus, Sun, Moon, Monitor, AlertTriangle, Trash2, Activity } from 'lucide-react'
+import { X, Settings, Key, Palette, Shield, Plug, Bot, Brain, Plus, Sun, Moon, Monitor, AlertTriangle, Trash2, Activity, ChevronDown } from 'lucide-react'
 import { useAppStore } from '@/store/useAppStore'
-import { useSettingsStore, type CustomModelKind } from '@/store/useSettingsStore'
+import { useSettingsStore } from '@/store/useSettingsStore'
 import type { ServerModel } from '@/types'
 import { THEMES } from '@/lib/theme'
 import { McpSettingsTab, type McpSettingsTabHandle } from '@/components/McpSettingsTab'
@@ -261,17 +261,39 @@ function GeneralTab() {
   )
 }
 
+/** 轻量折叠区（2026-11-03 设置页重排）：低频配置默认收起，不占主视觉 */
+function Disclosure({ label, hint, defaultOpen = false, children }: {
+  label: string
+  hint?: string
+  defaultOpen?: boolean
+  children: React.ReactNode
+}) {
+  const [open, setOpen] = useState(defaultOpen)
+  return (
+    <div className="rounded-lg border border-zy-border-soft">
+      <button
+        onClick={() => setOpen((o) => !o)}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-zy-bg-elev/60 transition-colors"
+      >
+        <ChevronDown className={`w-3.5 h-3.5 shrink-0 text-zy-text-dim transition-transform ${open ? '' : '-rotate-90'}`} />
+        <span className="text-xs font-medium">{label}</span>
+        {hint && <span className="ml-auto text-[10px] text-zy-text-dim">{hint}</span>}
+      </button>
+      {open && <div className="px-3 pb-3">{children}</div>}
+    </div>
+  )
+}
+
 /** ProvidersTab 对外句柄：header「新增模型」按钮驱动内部新增自定义模型 */
 export interface ProvidersTabHandle {
   openCreate: () => void
 }
 
-/** 模型与密钥（2026-10 UI 反馈 v2 重构）
- *  ① 对话模型改为下拉选择（与工作流默认模型同形态——统一选择范式）
- *  ② 自定义模型管理从独立 tab 合入本页：卡片式增删改，新增后的自定义模型
- *     按类型出现在各下拉列表中（对话模型下拉 + 工作流各类型下拉）
- *  自定义模型 id 语义：节点 data.modelId / selectedModelId 存 `custom:<cmId>`
- *  （可寻址多条自定义模型；`custom` 裸值保持向后兼容 = 该类型第一条） */
+/** 模型与密钥（2026-11-03 重排：符合用户心智模型，有主次）
+ *  ① 对话模型（主区）：平台模型下拉 + Auto；「我的模型」折叠区挂 BYOK 直连
+ *  ② 画板生成（次区）：图像/视频/音频/文字 默认模型，仅后台模型（生成类
+ *     自定义模型已退役——UI 认知过载 + 画板生成走平台计费闭环）
+ *  自定义模型 id 语义：selectedModelId 存 `custom:<cmId>` */
 const ProvidersTab = forwardRef<ProvidersTabHandle>(function ProvidersTab(_, ref) {
   const serverModels = useSettingsStore((s) => s.serverModels)
   const selectedModelId = useSettingsStore((s) => s.selectedModelId)
@@ -300,10 +322,10 @@ const ProvidersTab = forwardRef<ProvidersTabHandle>(function ProvidersTab(_, ref
   )
 
   const wfRows: Array<{ kind: 'text' | 'image' | 'video' | 'audio'; label: string }> = [
-    { kind: 'text', label: '文本节点' },
-    { kind: 'image', label: '图像节点' },
-    { kind: 'video', label: '视频节点' },
-    { kind: 'audio', label: '音频节点' },
+    { kind: 'image', label: '图像' },
+    { kind: 'video', label: '视频' },
+    { kind: 'audio', label: '音频' },
+    { kind: 'text', label: '文字' },
   ]
   const wfDefaultModelIds = useSettingsStore((s) => s.wfDefaultModelIds)
   const fetchWfDefaultModelIds = useSettingsStore((s) => s.fetchWfDefaultModelIds)
@@ -370,15 +392,12 @@ const ProvidersTab = forwardRef<ProvidersTabHandle>(function ProvidersTab(_, ref
   }), [addCustomModel])
 
   return (
-    <div className="space-y-4">
-      <div className="text-xs text-zy-text-soft bg-zy-bg-elev rounded-lg p-3">
-        对话模型与工作流模型统一在此选择。自定义模型走你自己的 API Key 直连（OpenAI 兼容协议），不消耗平台积分。
-      </div>
-
-      {/* 对话模型（富下拉：倍率徽章灰底紫字，直连标识中性灰——2026-10 UI 优化） */}
+    <div className="space-y-5">
+      {/* ── ① 对话模型（主区）── */}
       <div>
         <div className="flex items-center gap-2 mb-2 px-1">
           <span className="text-[10px] uppercase tracking-wide text-zy-text-dim font-medium">对话模型</span>
+          <span className="text-[10px] text-zy-text-dim">按 token 消耗积分</span>
         </div>
         <ModelSelect
           value={chatSelectValue}
@@ -394,42 +413,57 @@ const ProvidersTab = forwardRef<ProvidersTabHandle>(function ProvidersTab(_, ref
               badgeTone: 'multiplier' as const,
             })),
             ...(chatCustoms.length > 0
-              ? [
-                  ...chatCustoms.map((m) => ({
-                    value: `custom:${m.id}`,
-                    label: m.name,
-                    badge: '直连',
-                    badgeTone: 'neutral' as const,
-                  })),
-                ]
+              ? chatCustoms.map((m) => ({
+                  value: `custom:${m.id}`,
+                  label: m.name,
+                  badge: '直连',
+                  badgeTone: 'neutral' as const,
+                }))
               : []),
           ]}
         />
       </div>
 
-      {/* 工作流默认模型：画板 wf 节点执行时的预填默认（节点已选模型 > 画板默认 > 此处全局默认） */}
-      <div>
-        <div className="flex items-center gap-2 mb-2 px-1 pt-2">
-          <span className="text-[10px] uppercase tracking-wide text-zy-text-dim font-medium">工作流默认模型</span>
+      {/* 我的模型（BYOK 直连，折叠区）：接入你自己的 OpenAI 兼容对话模型，
+          Key 不上传、不消耗积分 */}
+      <div ref={listRef}>
+        <Disclosure label={`我的模型${customModels.length > 0 ? `（${customModels.length}）` : ''}`} hint="直连你的 API，不消耗积分">
+          {customModels.length === 0 ? (
+            <div className="text-center text-xs text-zy-text-dim py-4 border border-dashed border-zy-border-soft rounded-lg">
+              暂无模型，点击右上角「新增模型」接入你的 OpenAI 兼容对话模型
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {customModels.map((m) => (
+                <CustomModelCard
+                  key={m.id}
+                  model={m}
+                  highlight={highlightId === m.id}
+                  onHighlightDone={() => setHighlightId((h) => (h === m.id ? null : h))}
+                />
+              ))}
+            </div>
+          )}
+        </Disclosure>
+      </div>
+
+      {/* ── ② 画板生成（次区）：生成类模型由平台提供，按次消耗积分 ── */}
+      <div className="border-t border-zy-border-soft pt-4">
+        <div className="flex items-center gap-2 mb-2 px-1">
+          <span className="text-[10px] uppercase tracking-wide text-zy-text-dim font-medium">画板生成默认</span>
+          <span className="text-[10px] text-zy-text-dim">平台提供，按次消耗积分</span>
         </div>
         <div className="space-y-2">
           {wfRows.map(({ kind, label }) => {
             const list = wfModelLists[kind]
             const current = defaults[kind]
             const backendDefault = wfDefaultModelIds[kind]
-            const kindCustoms = customModels.filter((m) => m.modelType === kind && m.model.trim() && m.baseUrl.trim())
             const backendDefaultName = backendDefault
               ? list.find((m) => m.id === backendDefault)?.name ?? `#${backendDefault}`
               : null
-            const wfCustoms = kindCustoms.map((m) => ({
-              value: `custom:${m.id}`,
-              label: m.name,
-              badge: '直连',
-              badgeTone: 'neutral' as const,
-            }))
             return (
               <div key={kind} className="flex items-center gap-2">
-                <span className="w-16 shrink-0 text-xs text-zy-text-soft">{label}</span>
+                <span className="w-14 shrink-0 text-xs text-zy-text-soft">{label}</span>
                 <ModelSelect
                   className="flex-1"
                   value={current ?? ''}
@@ -447,9 +481,6 @@ const ProvidersTab = forwardRef<ProvidersTabHandle>(function ProvidersTab(_, ref
                     ...list
                       .filter((m) => m.id !== backendDefault)
                       .map((m) => ({ value: String(m.id), label: m.name })),
-                    ...(wfCustoms.length > 0
-                      ? [{ value: '', label: '', group: '自定义（用户直连）' }, ...wfCustoms]
-                      : []),
                   ]}
                 />
               </div>
@@ -457,33 +488,8 @@ const ProvidersTab = forwardRef<ProvidersTabHandle>(function ProvidersTab(_, ref
           })}
         </div>
         <p className="mt-2 px-1 text-[10px] text-zy-text-dim">
-          工作流节点未显式选模型时：优先用此处选择；选「后台默认」即跟随管理后台该类型的默认模型配置。
+          画板生成节点未指定模型时使用此处的默认；选「后台默认」即跟随管理后台配置。
         </p>
-      </div>
-
-      {/* 自定义模型管理（原独立 tab 合入）：卡片式增删改，配置后按类型进入上方各下拉 */}
-      <div ref={listRef}>
-        <div className="flex items-center gap-2 mb-2 px-1 pt-2">
-          <span className="text-[10px] uppercase tracking-wide text-zy-text-dim font-medium">
-            自定义模型{customModels.length > 0 ? `（${customModels.length}）` : ''}
-          </span>
-        </div>
-        {customModels.length === 0 ? (
-          <div className="text-center text-xs text-zy-text-dim py-4 border border-dashed border-zy-border-soft rounded-lg">
-            暂无自定义模型，点击右上角「新增模型」接入你的 OpenAI 兼容模型
-          </div>
-        ) : (
-          <div className="space-y-2">
-            {customModels.map((m) => (
-              <CustomModelCard
-                key={m.id}
-                model={m}
-                highlight={highlightId === m.id}
-                onHighlightDone={() => setHighlightId((h) => (h === m.id ? null : h))}
-              />
-            ))}
-          </div>
-        )}
       </div>
     </div>
   )
@@ -509,6 +515,31 @@ function CustomModelCard({
     return () => window.clearTimeout(t)
   }, [highlight, onHighlightDone])
 
+  // 测试连接（P1 UI 优化 2026-11-02）：主进程直发一次 1-token 探测请求，
+  // 实时反馈连通性/延迟/网关侧模型名——配置错误当场可见，不用发消息试错
+  const [testState, setTestState] = useState<'idle' | 'testing' | 'ok' | 'fail'>('idle')
+  const [testDetail, setTestDetail] = useState('')
+  const canTest = model.model.trim() && model.baseUrl.trim()
+  const runTest = async () => {
+    if (!canTest || testState === 'testing') return
+    setTestState('testing')
+    setTestDetail('')
+    const api = (window as { desktopAPI?: { llmTestChat?: (cfg: { baseUrl: string; apiKey: string; model: string; kind?: string }) => Promise<{ ok: boolean; latency_ms?: number; detail?: string }> } }).desktopAPI
+    if (!api?.llmTestChat) {
+      setTestState('fail')
+      setTestDetail('测试仅支持桌面端')
+      return
+    }
+    const result = await api.llmTestChat({ baseUrl: model.baseUrl, apiKey: model.apiKey, model: model.model, kind: 'chat' })
+    if (result.ok) {
+      setTestState('ok')
+      setTestDetail(result.detail ?? '连通正常')
+    } else {
+      setTestState('fail')
+      setTestDetail(result.detail ?? '连接失败')
+    }
+  }
+
   return (
     <div
       className={`rounded-lg border p-3 space-y-2.5 transition-colors ${
@@ -522,16 +553,20 @@ function CustomModelCard({
           value={model.name}
           onChange={(e) => upd({ name: e.target.value })}
         />
-        <select
-          className="input h-7 text-xs w-36"
-          value={model.modelType}
-          onChange={(e) => upd({ modelType: e.target.value as CustomModelKind })}
-          title="模型类型：决定该配置出现在哪个下拉列表"
+        <button
+          onClick={runTest}
+          disabled={!canTest || testState === 'testing'}
+          className={`shrink-0 rounded-md border px-2 py-1 text-[11px] transition-colors ${
+            testState === 'ok'
+              ? 'border-zy-green/50 text-zy-green'
+              : testState === 'fail'
+                ? 'border-red-400/50 text-red-400'
+                : 'border-zy-border text-zy-text-soft hover:border-zy-accent/60 hover:text-zy-text disabled:opacity-40'
+          }`}
+          title="直连测试：发一次 1-token 探测请求验证配置"
         >
-          {(Object.keys(CUSTOM_KIND_LABEL) as CustomModelKind[]).map((k) => (
-            <option key={k} value={k}>{CUSTOM_KIND_LABEL[k]}</option>
-          ))}
-        </select>
+          {testState === 'testing' ? '测试中…' : testState === 'ok' ? '已连通' : testState === 'fail' ? '失败' : '测试连接'}
+        </button>
         <button
           onClick={() => removeCustomModel(model.id)}
           className="shrink-0 rounded-md p-1.5 text-zy-text-dim hover:text-red-400 hover:bg-red-400/10"
@@ -540,10 +575,19 @@ function CustomModelCard({
           <Trash2 className="w-3.5 h-3.5" />
         </button>
       </div>
+      {testDetail && (
+        <div
+          className={`text-[11px] rounded-md px-2 py-1 ${
+            testState === 'ok' ? 'text-zy-green bg-zy-green/5' : 'text-red-400 bg-red-400/5'
+          }`}
+        >
+          {testDetail}
+        </div>
+      )}
       <div className="grid grid-cols-2 gap-2">
         <input
           className="input h-7 text-xs"
-          placeholder={model.modelType === 'image' ? '模型名，如 flux-schnell' : model.modelType === 'video' ? '模型名，如 wan2.6' : '模型名，如 gpt-4o'}
+          placeholder="模型名，如 gpt-4o"
           value={model.model}
           onChange={(e) => upd({ model: e.target.value })}
         />
@@ -561,8 +605,7 @@ function CustomModelCard({
         value={model.apiKey}
         onChange={(e) => upd({ apiKey: e.target.value })}
       />
-      {/* 上下文窗口/输出上限仅对话类有意义 */}
-      {model.modelType === 'chat' && (
+      {/* 上下文窗口/输出上限（对话模型参数） */}
         <div className="grid grid-cols-2 gap-3 pt-1">
           <div>
             <label className="mb-1 block text-[11px] text-zy-text-dim">上下文窗口（Token）· 输入</label>
@@ -621,17 +664,8 @@ function CustomModelCard({
             </div>
           </div>
         </div>
-      )}
     </div>
   )
-}
-
-const CUSTOM_KIND_LABEL: Record<CustomModelKind, string> = {
-  chat: '对话模型',
-  text: '工作流文本模型',
-  image: '工作流图像模型',
-  video: '工作流视频模型',
-  audio: '工作流音频模型',
 }
 
 function PrivacyTab() {

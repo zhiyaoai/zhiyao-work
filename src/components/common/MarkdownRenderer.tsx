@@ -1,6 +1,7 @@
 import { useState, useMemo, memo } from 'react'
 import { Copy, Check, FileDown, ChevronDown, ChevronRight } from 'lucide-react'
 import { useAppStore } from '@/store/useAppStore'
+import { useBoardStore, kindForFile } from '@/store/useBoardStore'
 import { Tooltip } from '@/components/Tooltip'
 
 /**
@@ -328,11 +329,26 @@ function renderInline(text: string): React.ReactNode[] {
       const inner = token.slice(1, -1)
       const pm = inner.match(PATH_RE)
       if (pm) {
-        // 文件路径：可点击直接打开（对标 TraeWork 内联 chip：浅灰圆角底 + 蓝色字）
+        // 文件路径：可点击在画板打开节点并锚定（对标 TraeWork 内联 chip）
+        // 画板应用文件第一落点是画板节点：openFileToNode（已有聚焦/已关重开/新建居中）
+        // → revealNode 视口飞过去 → 行号交给 openFile 写 pendingRevealLine 锚定
+        const openPath = async () => {
+          const board = useBoardStore.getState()
+          if (!board.hydrated) {
+            // 画板未挂载（理论不可达）：回退标签页语义
+            await useAppStore.getState().openFile(pm[1], undefined, pm[2] ? Number(pm[2]) : undefined)
+            return
+          }
+          const fileName = pm[1].split(/[\\/]/).pop() ?? pm[1]
+          const nodeId = board.openFileToNode(pm[1], kindForFile(fileName), fileName)
+          if (nodeId) board.revealNode(nodeId)
+          // 预读内容 + 行号锚定（节点内嵌编辑器/全屏态消费）
+          await useAppStore.getState().openFile(pm[1], undefined, pm[2] ? Number(pm[2]) : undefined)
+        }
         nodes.push(
           <Tooltip key={key++} label={`点击打开 ${inner}`}>
             <code
-              onClick={() => useAppStore.getState().openFile(pm[1])}
+              onClick={() => void openPath()}
               className="px-1 py-0.5 rounded bg-zy-bg-soft text-zy-accent text-[12px] font-mono cursor-pointer hover:bg-zy-accent/15 transition-colors"
             >
               {inner}

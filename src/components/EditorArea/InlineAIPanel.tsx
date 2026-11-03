@@ -70,7 +70,7 @@ export function InlineAIPanel({ view, path, from, to, originalText, onClose }: I
     const prompt =
       `文件：${path}\n语言：${language}\n改写指令：${trimmed}\n\n需要改写的代码：\n${originalText}`
     try {
-      const out = await callLLMLightweight(prompt, INLINE_AI_SYSTEM, maxTokens)
+      const { text: out } = await callLLMLightweight(prompt, INLINE_AI_SYSTEM, maxTokens)
       // 剥离模型可能违规输出的 markdown 代码块围栏
       const cleaned = out.replace(/^```[\w-]*\n?/, '').replace(/\n?```\s*$/, '')
       if (!cleaned) {

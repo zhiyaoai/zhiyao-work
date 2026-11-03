@@ -1,10 +1,79 @@
 import { create } from 'zustand'
-import { persist } from 'zustand/middleware'
+import { persist, createJSONStorage } from 'zustand/middleware'
 import type { ThemeName, AccentName, LLMProvider, ServerModel } from '@/types'
 import { PROVIDERS, getProvider } from '@/lib/llm'
 import { normalizeTheme, normalizeAccent } from '@/lib/theme'
 import { DEFAULT_LLM, API_BASE_URL } from '@/config/app'
 import { useAuthStore } from '@/store/useAuthStore'
+
+/** ===== API Key safeStorage 加密（P1 bugfix 2026-11-02）=====
+ *  自定义模型 apiKey 此前明文落 localStorage——任何本机进程可读（隐私页却承诺
+ *  "API Key 存储于本地"加密）。照 useAuthStore token 的 enc: 模式加密：
+ *  写入时 customModels[*].apiKey 逐条加密加前缀；读取时解密还原。
+ *  safeStorage 不可用（网页版/开发早期）降级明文，行为不回退。
+ */
+const ENC_PREFIX = 'enc:'
+
+interface DesktopAPISafeStorage {
+  safeStorageEncrypt?: (plaintext: string) => Promise<string | null>
+  safeStorageDecrypt?: (ciphertext: string) => Promise<string | null>
+}
+function getDesktopAPI(): DesktopAPISafeStorage | null {
+  if (typeof window === 'undefined') return null
+  return (window as unknown as { desktopAPI?: DesktopAPISafeStorage }).desktopAPI ?? null
+}
+
+const encryptedSettingsStorage = createJSONStorage(() => ({
+  getItem: async (name: string): Promise<string | null> => {
+    const raw = localStorage.getItem(name)
+    if (!raw) return null
+    try {
+      const parsed = JSON.parse(raw)
+      const models = parsed?.state?.customModels
+      const api = getDesktopAPI()
+      if (Array.isArray(models) && api?.safeStorageDecrypt) {
+        let changed = false
+        for (const m of models) {
+          const k = m?.apiKey
+          if (typeof k === 'string' && k.startsWith(ENC_PREFIX)) {
+            const dec = await api.safeStorageDecrypt(k.slice(ENC_PREFIX.length))
+            if (dec !== null) { m.apiKey = dec; changed = true }
+            else { m.apiKey = ''; changed = true } // 解密失败（密钥链变更）：清空重填
+          }
+        }
+        if (changed) return JSON.stringify(parsed)
+      }
+      return raw
+    } catch {
+      return raw
+    }
+  },
+  setItem: async (name: string, value: string): Promise<void> => {
+    try {
+      const parsed = JSON.parse(value)
+      const models = parsed?.state?.customModels
+      const api = getDesktopAPI()
+      if (Array.isArray(models) && api?.safeStorageEncrypt) {
+        const encPromises = models.map(async (m: { apiKey?: unknown }) => {
+          const k = m.apiKey
+          if (typeof k === 'string' && k && !k.startsWith(ENC_PREFIX)) {
+            const enc = await api.safeStorageEncrypt!(k)
+            if (enc !== null) m.apiKey = ENC_PREFIX + enc
+          }
+        })
+        await Promise.all(encPromises)
+        localStorage.setItem(name, JSON.stringify(parsed))
+        return
+      }
+      localStorage.setItem(name, value)
+    } catch {
+      localStorage.setItem(name, value)
+    }
+  },
+  removeItem: async (name: string): Promise<void> => {
+    localStorage.removeItem(name)
+  },
+}))
 
 /** 自定义模型用途：chat=主对话模型 / text|image|video|audio=工作流节点直连（免计费） */
 export type CustomModelKind = 'chat' | 'text' | 'image' | 'video' | 'audio'
@@ -55,6 +124,14 @@ interface SettingsState {
   customModels: CustomModel[]
   /** 当前用于主对话的自定义模型 id（selectedModelId==='custom' 时生效） */
   activeChatCustomId: string | null
+  /** 项目级模型记忆（多项目隔离 2026-10-30）：rootPath → 该项目上次用的模型。
+   *  切项目时归档/恢复主对话模型选择（selectedModelId + activeChatCustomId），
+   *  未记录的项目沿用全局当前值 */
+  projectModelMemory: Record<string, { selectedModelId: number | 'custom' | 'auto' | null; activeChatCustomId: string | null }>
+  /** 归档当前模型选择到旧项目，恢复目标项目的模型选择（openProject 调用） */
+  switchProjectModel: (fromRoot: string | null, toRoot: string) => void
+  /** 移除项目模型记忆（closeProject 调用） */
+  dropProjectModel: (rootPath: string) => void
   /** 后台配置的工作流各类型默认模型 id（by-type 接口的 default_model_id） */
   wfDefaultModelIds: Partial<Record<'text' | 'image' | 'video' | 'audio', number | null>>
 
@@ -118,16 +195,18 @@ function mapProvider(provider: string): LLMProvider {
   return mapping[provider] ?? 'custom'
 }
 
-/** 新自定义模型条目默认值 */
-function newCustomModel(kind: CustomModelKind): CustomModel {
+/** 新自定义模型条目默认值。
+ *  2026-11-03 架构收缩：自定义模型仅保留对话类（工作流生成类退役——画板
+ *  生成走后台模型计费闭环）。kind 参数保留仅为类型兼容，恒按 chat 建。 */
+function newCustomModel(_kind?: CustomModelKind): CustomModel {
   return {
     id: `cm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-    name: kind === 'chat' ? '自定义对话模型' : `自定义${kind === 'text' ? '文本' : kind === 'image' ? '图像' : kind === 'video' ? '视频' : '音频'}模型`,
+    name: '自定义对话模型',
     model: '',
     baseUrl: '',
     apiKey: '',
     provider: 'custom',
-    modelType: kind,
+    modelType: 'chat',
     contextWindow: 128000,
     maxTokens: 16384,
   }
@@ -155,6 +234,33 @@ export const useSettingsStore = create<SettingsState>()(
       defaultTextModelId: null,
       customModels: [],
       activeChatCustomId: null,
+      projectModelMemory: {},
+      switchProjectModel: (fromRoot, toRoot) => {
+        if (fromRoot === toRoot) return
+        set((s) => {
+          const memory = { ...s.projectModelMemory }
+          // 归档旧项目（顶层是激活项目的现场）
+          if (fromRoot) {
+            memory[fromRoot] = {
+              selectedModelId: s.selectedModelId,
+              activeChatCustomId: s.activeChatCustomId,
+            }
+          }
+          // 恢复目标项目（无记录 = 沿用全局当前值，不强行清空）
+          const target = memory[toRoot]
+          if (!target) return { projectModelMemory: memory }
+          return {
+            projectModelMemory: memory,
+            selectedModelId: target.selectedModelId,
+            activeChatCustomId: target.activeChatCustomId,
+          }
+        })
+      },
+      dropProjectModel: (rootPath) =>
+        set((s) => {
+          const { [rootPath]: _drop, ...rest } = s.projectModelMemory
+          return { projectModelMemory: rest }
+        }),
       wfDefaultModelIds: {},
 
       modelsLoaded: false,
@@ -187,10 +293,20 @@ export const useSettingsStore = create<SettingsState>()(
           customModels: s.customModels.map((m) => (m.id === id ? { ...m, ...patch } : m)),
         })),
       removeCustomModel: (id) =>
-        set((s) => ({
-          customModels: s.customModels.filter((m) => m.id !== id),
-          activeChatCustomId: s.activeChatCustomId === id ? null : s.activeChatCustomId,
-        })),
+        set((s) => {
+          // 悬空引用清理（P1 bugfix 2026-11-02）：defaultXxxModelId 存 custom:<id> 形态，
+          // 删除该条后不清理 → 下拉显示空值且画板节点解析落空。统一回退后台默认。
+          const dangling = `custom:${id}`
+          const clearIfDangling = (v: string | null) => (v === dangling ? null : v)
+          return {
+            customModels: s.customModels.filter((m) => m.id !== id),
+            activeChatCustomId: s.activeChatCustomId === id ? null : s.activeChatCustomId,
+            defaultTextModelId: clearIfDangling(s.defaultTextModelId),
+            defaultImageModelId: clearIfDangling(s.defaultImageModelId),
+            defaultVideoModelId: clearIfDangling(s.defaultVideoModelId),
+            defaultAudioModelId: clearIfDangling(s.defaultAudioModelId),
+          }
+        }),
       setActiveChatCustomId: (id) => set({ activeChatCustomId: id }),
       fetchWfDefaultModelIds: async () => {
         // by-type 接口 2026-10 起必须登录（get_current_user）：未登录直接跳过，
@@ -228,10 +344,7 @@ export const useSettingsStore = create<SettingsState>()(
         if (local) return local
         const backend = s.wfDefaultModelIds[kind]
         if (backend != null) return String(backend)
-        // 该类型已配置自定义模型：直连（用户自己的 key，免计费）
-        if (s.customModels.some((m) => m.modelType === kind && m.model.trim() && m.baseUrl.trim())) {
-          return 'custom'
-        }
+        // 自定义工作流模型已退役（2026-11-03）：生成节点恒用后台模型
         return null
       },
       completeOnboarding: () => set({ onboardingCompleted: true }),
@@ -358,6 +471,8 @@ export const useSettingsStore = create<SettingsState>()(
     {
       name: 'zycode-settings',
       version: 11,
+      // API Key safeStorage 加密：写入加密/读取解密（见文件头注释）
+      storage: encryptedSettingsStorage,
       migrate: (persisted, version) => {
         const s = (persisted ?? {}) as Partial<SettingsState>
         // 主题现有三档：日间 github-light / 夜间 zycode-dark / 跟随系统 auto
@@ -402,15 +517,19 @@ export const useSettingsStore = create<SettingsState>()(
         const p = (persisted ?? {}) as Partial<SettingsState> & {
           customModel?: Record<string, unknown>
         }
-        // 旧版单条 customModel（无 modelType）迁移为列表形态：
-        // 主配置 → chat 条目；subModels 各桶 → 对应类型条目（有模型名才保留）
+        // 旧版单条 customModel（无 modelType）迁移为列表形态：仅迁移主配置（chat）。
+        // 2026-11-03 架构收缩：工作流生成类自定义模型退役——存量非 chat 条目
+        // 一律过滤（画板生成恒用后台模型计费）
         let customModels: CustomModel[] = Array.isArray(p.customModels)
-          ? p.customModels.map((m) => ({
-              ...newCustomModel(m.modelType ?? 'chat'),
-              ...m,
-              contextWindow: Number(m.contextWindow) >= 0 ? Number(m.contextWindow) : 128000,
-              maxTokens: Number(m.maxTokens) >= 0 ? Number(m.maxTokens) : 16384,
-            }))
+          ? p.customModels
+              .filter((m) => (m.modelType ?? 'chat') === 'chat')
+              .map((m) => ({
+                ...newCustomModel('chat'),
+                ...m,
+                modelType: 'chat' as const,
+                contextWindow: Number(m.contextWindow) >= 0 ? Number(m.contextWindow) : 128000,
+                maxTokens: Number(m.maxTokens) >= 0 ? Number(m.maxTokens) : 16384,
+              }))
           : []
         if (p.customModel && typeof p.customModel === 'object' && (p.customModel as { model?: string }).model) {
           const old = p.customModel as {
@@ -429,18 +548,7 @@ export const useSettingsStore = create<SettingsState>()(
             maxTokens: Number(old.maxTokens) >= 0 ? Number(old.maxTokens) : 16384,
           }
           customModels = [chat, ...customModels]
-          for (const kind of ['text', 'image', 'video', 'audio'] as const) {
-            const sub = old.subModels?.[kind]
-            if (sub?.model) {
-              customModels.push({
-                ...newCustomModel(kind),
-                name: `自定义${kind === 'text' ? '文本' : kind === 'image' ? '图像' : kind === 'video' ? '视频' : '音频'}模型`,
-                model: sub.model,
-                baseUrl: sub.baseUrl || old.baseUrl || '',
-                apiKey: sub.apiKey || old.apiKey || '',
-              })
-            }
-          }
+          // 旧 subModels（text/image/video/audio）不再迁移——生成类自定义已退役
         }
         return {
           ...current,

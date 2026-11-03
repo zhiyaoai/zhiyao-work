@@ -9,6 +9,7 @@ import { useAuthStore } from '@/store/useAuthStore'
 import { useBoardStore } from '@/store/useBoardStore'
 import { useSessionStore } from '@/store/useSessionStore'
 import { useCommandOutputStore } from '@/store/useCommandOutputStore'
+import { useAppStore } from '@/store/useAppStore'
 import type { ChatMessage } from '@/types'
 import { canvasToast } from './toast'
 import { API_BASE_URL } from '@/config/app'
@@ -625,11 +626,14 @@ export function ContextView() {
  * - 浏览器：画板 browser 节点直接充当（无进程模型），点击聚焦对应节点
  */
 export function SessionsView() {
-  const terminals = useSessionStore((s) => s.terminals)
+  const allTerminals = useSessionStore((s) => s.terminals)
   const syncFromMain = useSessionStore((s) => s.syncFromMain)
   const stopTerminal = useSessionStore((s) => s.stopTerminal)
   const restartTerminal = useSessionStore((s) => s.restartTerminal)
   const disposeTerminal = useSessionStore((s) => s.disposeTerminal)
+  // 多项目隔离：只显示当前项目的终端（cwd 空串 = 旧数据未记录，保底显示）
+  const projectRoot = useAppStore((s) => s.project?.rootPath ?? '')
+  const terminals = allTerminals.filter((t) => !t.cwd || t.cwd === projectRoot)
   const nodes = useBoardStore((s) => s.nodes)
   const closedRecords = useBoardStore((s) => s.closedRecords)
   const openTerminalNode = useBoardStore((s) => s.openTerminalNode)
@@ -1010,6 +1014,10 @@ export function SessionsView() {
                   >
                     <button
                       onClick={() => focusNode(n.id)}
+                      onDoubleClick={() => {
+                        // 双击 = 视口锚定到该浏览器节点（fitView，与终端/文件条目同语义）
+                        revealNode(n.id)
+                      }}
                       onContextMenu={(e) => {
                         e.preventDefault()
                         setCtxSession({ type: 'browser', id: n.id, screenX: e.clientX, screenY: e.clientY })

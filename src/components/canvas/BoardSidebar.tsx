@@ -5,14 +5,14 @@ import { FilePlus, FolderPlus, RefreshCw } from 'lucide-react'
 import { ProjectTree } from './ProjectTree'
 import { TasksView, ContextView, SessionsView } from './SideViews'
 import { GlobalSearchPanel } from '@/components/EditorArea/GlobalSearchPanel'
-import { TestPanel } from '@/components/canvas/TestPanel'
+import { HistoryPanel } from './HistoryPanel'
 
 const VIEW_TITLES: Record<string, string> = {
   files: '目录',
   tasks: '任务',
   context: '上下文',
   search: '搜索',
-  tests: '测试',
+  history: '源代码管理',
 }
 
 /** 文件树操作事件桥（2026-09）：标题行图标与 ProjectTree 内部状态解耦——
@@ -143,10 +143,11 @@ export function BoardSidebar() {
               <GlobalSearchPanel />
             </div>
           )}
-          {sideView === 'tests' && (
+          {sideView === 'history' && (
             <div className="min-h-0 flex-1 overflow-y-auto thin-scrollbar">
-              {/* P6②（gap-roadmap）：测试面板——框架识别 + 三粒度运行 + 红绿结果 */}
-              <TestPanel />
+              {/* P3A 重设计（2026-10-30）：修改历史时间线——只做回滚锚点
+                  （审阅弹窗只保留 diff，时间线从弹窗移出） */}
+              <HistoryPanel />
             </div>
           )}
         </div>

@@ -172,6 +172,19 @@ export default function App() {
     }
   }, [fetchProfile, fetchServerModels, fetchSystemDefaultModels, loadConversations])
 
+  // ── Token 主动续期（2026-11-03 掉登录修复）──
+  // 每 12h 静默续期一次（后端 7 天宽限）：只要 app 在用就永不过期；
+  // 失败静默（apiFetch 401 兜底链路会在下次请求时再续）。资源开销：
+  // 客户端 setInterval + 服务端每用户每天 2 个纯 JWT 编解码请求，可忽略。
+  const token = useAuthStore((s) => s.token)
+  useEffect(() => {
+    if (!token) return
+    const t = window.setInterval(() => {
+      void useAuthStore.getState().refreshToken().catch(() => {})
+    }, 12 * 60 * 60 * 1000)
+    return () => window.clearInterval(t)
+  }, [token])
+
   // 全局快捷键
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {

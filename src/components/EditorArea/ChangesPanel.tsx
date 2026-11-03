@@ -1,20 +1,19 @@
 /**
- * 多文件变更批量预览面板
+ * AI 变更审阅面板（P3A 分工重设计 2026-10-30）
  *
- * 对标 Trae：AI 一次对话修改多个文件后，统一展示所有变更，
- * 支持逐个查看 diff、一键全部接受、一键全部撤销。
+ * 只做 diff 审阅：平铺展示当前待审阅的变更文件，每行「改前→现在」的文件级总 diff，
+ * 支持逐文件接受/撤销、全部接受/全部撤销。
+ *
+ * 时间线职责已移出（用户决策）：按轮分组的历史/撤回锚点在左侧「历史」面板
+ * （HistoryPanel）——diff 数据天然是文件级总量（fileChanges 每文件一份记录，
+ * 多轮修改同一文件会覆盖合并），不按轮拆分，避免「点旧轮文件行看到最新内容」的误导。
  */
-import { useEffect, useMemo, useState } from 'react'
-import { Check, RotateCcw, X, FilePlus, FileEdit, FileX, ChevronRight, History, Camera } from 'lucide-react'
+import { useMemo } from 'react'
+import { Check, RotateCcw, X, FilePlus, FileEdit, FileX, ChevronRight } from 'lucide-react'
 import { useAppStore } from '@/store/useAppStore'
 import { useDialogStore } from '@/store/useDialogStore'
 import { computeLineDiff } from '@/lib/diff'
-import {
-  getCheckpoints,
-  rollbackToCheckpoint,
-  subscribeCheckpoints,
-  type Checkpoint,
-} from '@/lib/checkpoint'
+import { clearAllCheckpoints } from '@/lib/checkpoint'
 import type { FileChange } from '@/types'
 
 interface ChangesPanelProps {
@@ -22,13 +21,30 @@ interface ChangesPanelProps {
   onClose: () => void
 }
 
+/** 变更类型元信息 */
+function getTypeMeta(type: FileChange['type']): {
+  icon: typeof FilePlus
+  color: string
+  label: string
+} {
+  switch (type) {
+    case 'create':
+      return { icon: FilePlus, color: 'text-zy-green', label: '新建' }
+    case 'edit':
+      return { icon: FileEdit, color: 'text-zy-accent', label: '修改' }
+    case 'delete':
+      return { icon: FileX, color: 'text-zy-danger', label: '删除' }
+  }
+}
+
 export function ChangesPanel({ onClose }: ChangesPanelProps) {
   const fileChanges = useAppStore((s) => s.fileChanges)
   const clearAllFileChanges = useAppStore((s) => s.clearAllFileChanges)
   const revertAllFileChanges = useAppStore((s) => s.revertAllFileChanges)
+  const setDiffViewPath = useAppStore((s) => s.setDiffViewPath)
+  const diffViewPath = useAppStore((s) => s.diffViewPath)
   const clearFileChange = useAppStore((s) => s.clearFileChange)
   const revertFileChange = useAppStore((s) => s.revertFileChange)
-  const setDiffViewPath = useAppStore((s) => s.setDiffViewPath)
 
   const changes = Object.values(fileChanges)
 
@@ -57,9 +73,8 @@ export function ChangesPanel({ onClose }: ChangesPanelProps) {
   }, [changes])
 
   const handleView = (path: string) => {
-    // 只切 diffViewPath 不关面板：两种宿主（经典 EditorArea / 画板浮层）都按
-    // diffViewPath 三元优先渲染 DiffView，面板关掉再开才能看 diff 就是 onClose() 画蛇添足所致
-    setDiffViewPath(path)
+    // 写 diffViewPath 由宿主分栏展开（画板浮层左列表右 diff；再点已选中文件收折）
+    setDiffViewPath(diffViewPath === path ? null : path)
   }
 
   const handleAcceptOne = (path: string) => {
@@ -75,12 +90,15 @@ export function ChangesPanel({ onClose }: ChangesPanelProps) {
   }
 
   const handleAcceptAll = () => {
+    // 全部接受：活记录清空 + 历史时间线清空（下次改动从第 1 轮重新计数）
     clearAllFileChanges()
+    clearAllCheckpoints()
     onClose()
   }
 
   const handleRevertAll = async () => {
     await revertAllFileChanges()
+    clearAllCheckpoints()
     onClose()
   }
 
@@ -127,11 +145,8 @@ export function ChangesPanel({ onClose }: ChangesPanelProps) {
         </button>
       </div>
 
-      {/* P3A（gap-roadmap）：步骤级回溯时间线——工具批次边界自动打点，点击回滚到该时刻 */}
-      <CheckpointTimeline />
-
-      {/* 变更文件列表 */}
-      <div className="flex-1 overflow-auto">
+      {/* 文件列表：每行点开右侧展开「改前→现在」总 diff */}
+      <div className="flex-1 overflow-auto thin-scrollbar">
         {changes.map((change) => {
           const meta = getTypeMeta(change.type)
           const stats =
@@ -141,10 +156,13 @@ export function ChangesPanel({ onClose }: ChangesPanelProps) {
                 ? { additions: 0, deletions: change.oldContent.split('\n').length }
                 : computeLineDiff(change.oldContent, change.newContent).stats
           const Icon = meta.icon
+          const active = diffViewPath === change.path
           return (
             <div
               key={change.path}
-              className="group flex items-center gap-2 px-3 py-2 border-b border-zy-border-soft/50 hover:bg-zy-bg-elev/50 transition-colors"
+              className={`group flex items-center gap-2 px-3 py-2 border-b border-zy-border-soft/50 transition-colors ${
+                active ? 'bg-zy-accent/10' : 'hover:bg-zy-bg-elev/50'
+              }`}
             >
               <Icon className={`w-3.5 h-3.5 shrink-0 ${meta.color}`} />
               <button
@@ -152,7 +170,13 @@ export function ChangesPanel({ onClose }: ChangesPanelProps) {
                 className="flex-1 min-w-0 text-left flex items-center gap-1"
                 title="查看 diff 详情"
               >
-                <code className="text-xs text-zy-text truncate">{change.path}</code>
+                <code
+                  className={`text-xs truncate ${
+                    active ? 'text-zy-accent' : 'text-zy-text'
+                  }`}
+                >
+                  {change.path}
+                </code>
                 <ChevronRight className="w-3 h-3 text-zy-text-dim opacity-0 group-hover:opacity-100 transition-opacity" />
               </button>
               <span className="text-xs text-zy-green font-medium shrink-0">+{stats.additions}</span>
@@ -162,7 +186,7 @@ export function ChangesPanel({ onClose }: ChangesPanelProps) {
                   <button
                     onClick={() => handleRevertOne(change.path)}
                     className="btn-ghost h-6 w-6 p-0"
-                    title="撤销此文件"
+                    title="撤销此文件（恢复 AI 修改前）"
                   >
                     <RotateCcw className="w-3 h-3" />
                   </button>
@@ -170,7 +194,7 @@ export function ChangesPanel({ onClose }: ChangesPanelProps) {
                 <button
                   onClick={() => handleAcceptOne(change.path)}
                   className="btn-ghost h-6 w-6 p-0 text-zy-green"
-                  title="接受此文件"
+                  title="接受此文件（保留修改）"
                 >
                   <Check className="w-3 h-3" />
                 </button>
@@ -187,7 +211,6 @@ export function ChangesPanel({ onClose }: ChangesPanelProps) {
 function PanelHeader({ count, onClose }: { count: number; onClose: () => void }) {
   return (
     <div className="flex items-center gap-2 px-3 py-2 border-b border-zy-border-soft bg-zy-bg-soft shrink-0">
-      <FileEdit className="w-4 h-4 text-zy-accent" />
       <span className="text-sm font-semibold text-zy-text">AI 变更审阅</span>
       {count > 0 && (
         <span className="text-xs text-zy-accent font-medium px-1.5 py-0.5 bg-zy-accent/20 rounded-md">
@@ -198,118 +221,6 @@ function PanelHeader({ count, onClose }: { count: number; onClose: () => void })
       <button onClick={onClose} className="btn-ghost h-7 w-7 p-0" title="关闭面板">
         <X className="w-3.5 h-3.5" />
       </button>
-    </div>
-  )
-}
-
-/** 变更类型元信息 */
-function getTypeMeta(type: FileChange['type']): {
-  icon: typeof FilePlus
-  color: string
-  label: string
-} {
-  switch (type) {
-    case 'create':
-      return { icon: FilePlus, color: 'text-zy-green', label: '新建' }
-    case 'edit':
-      return { icon: FileEdit, color: 'text-zy-accent', label: '修改' }
-    case 'delete':
-      return { icon: FileX, color: 'text-zy-danger', label: '删除' }
-  }
-}
-
-/**
- * P3A（gap-roadmap 2026-10-28）：步骤级回溯时间线
- * - AI 任务执行期间，每个含文件写入的工具批次边界自动打 checkpoint
- * - 点击任意 checkpoint = 回滚到该时刻（回滚前自动再打点，可撤销回滚）
- * - 折叠态默认收起（一行入口），不打扰常规审阅流
- */
-function CheckpointTimeline() {
-  const [open, setOpen] = useState(false)
-  const [cps, setCps] = useState<Checkpoint[]>([])
-  const [rolling, setRolling] = useState(false)
-
-  useEffect(() => {
-    const sync = () => setCps(getCheckpoints())
-    sync()
-    return subscribeCheckpoints(sync)
-  }, [])
-
-  if (cps.length === 0) return null
-
-  const fmtTime = (ts: number) => {
-    const d = new Date(ts)
-    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
-  }
-
-  const handleRollback = async (cp: Checkpoint) => {
-    if (rolling) return
-    const ok = await useDialogStore.getState().askConfirm({
-      title: '回滚到该步骤',
-      message: `将把 ${Object.keys(cp.files).length} 个文件恢复到「${cp.label}」时刻（${fmtTime(cp.createdAt)}）的状态。\n回滚前会自动保存当前快照，可再次撤销回滚。确定继续？`,
-    })
-    if (!ok) return
-    setRolling(true)
-    try {
-      const { restored, failed } = await rollbackToCheckpoint(cp.id)
-      if (failed.length > 0) {
-        await useDialogStore.getState().askAlert({
-          title: '部分文件回滚失败',
-          message: `失败 ${failed.length} 个：${failed.join('、')}\n成功的 ${restored.length} 个已恢复。`,
-        })
-      }
-    } catch (e) {
-      await useDialogStore.getState().askAlert({ title: '回滚失败', message: (e as Error).message })
-    } finally {
-      setRolling(false)
-    }
-  }
-
-  return (
-    <div className="border-b border-zy-border-soft/50 bg-zy-bg-soft/40">
-      <button
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-zy-bg-elev/50"
-      >
-        <History className="h-3.5 w-3.5 text-zy-accent" />
-        <span className="text-[11px] font-medium text-zy-text-soft">
-          回溯时间线
-        </span>
-        <span className="rounded-full bg-zy-accent/15 px-1.5 text-[10px] font-medium text-zy-accent">
-          {cps.length}
-        </span>
-        <ChevronRight
-          className={`ml-auto h-3.5 w-3.5 text-zy-text-dim transition-transform ${open ? 'rotate-90' : ''}`}
-        />
-      </button>
-      {open && (
-        <div className="max-h-44 overflow-y-auto px-3 pb-2 thin-scrollbar">
-          {cps.map((cp, i) => (
-            <button
-              key={cp.id}
-              disabled={rolling}
-              onClick={() => handleRollback(cp)}
-              className={`flex w-full items-start gap-2 rounded-md px-1.5 py-1.5 text-left transition-colors hover:bg-zy-elev-hover/10 disabled:opacity-50 ${
-                i === 0 ? 'bg-zy-accent/5' : ''
-              }`}
-              title="回滚到该步骤"
-            >
-              <Camera className="mt-0.5 h-3 w-3 shrink-0 text-zy-text-dim" />
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-[11px] text-zy-text">{cp.label}</div>
-                <div className="text-[10px] text-zy-text-dim">
-                  {fmtTime(cp.createdAt)} · {Object.keys(cp.files).length} 个文件基线
-                  {cp.reason === 'pre-rollback' && ' · 回滚前快照'}
-                </div>
-              </div>
-              <RotateCcw className="mt-0.5 h-3 w-3 shrink-0 text-zy-text-dim" />
-            </button>
-          ))}
-          <p className="mt-1 px-1.5 text-[10px] leading-relaxed text-zy-text-dim">
-            AI 每次文件写入批次自动留点；点击任意时间点回滚（回滚前自动保存快照，可再撤销）。
-          </p>
-        </div>
-      )}
     </div>
   )
 }

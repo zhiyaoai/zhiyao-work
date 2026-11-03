@@ -963,7 +963,17 @@ export async function browserWait(
   for (;;) {
     try {
       const ok = await hit.entry.webview.executeJavaScript(script, true)
-      if (ok === true) return { nodeId: hit.nodeId, ok: true, url: safeURL(hit.entry), detail: `条件已满足（等待 ${Date.now() - started}ms）` }
+      if (ok === true) {
+        // P3-4（20261102 二阶，SparkIcon 白屏事故）：条件匹配成功 ≠ 页面健康——
+        // 实测 browser_wait 匹配到 Header Logo 文本后宣布页面正常，而 lazy chunk
+        // 随后抛 SyntaxError 整树卸载成白屏。匹配成功时附控制台错误速览（最近 3 条
+        // level=2），有错误则显式降级 detail——阻断"文本在 = 渲染成功"的误判路径。
+        const errs = hit.entry.console.filter((c) => c.level === 2).slice(-3)
+        const errNote = errs.length > 0
+          ? `。⚠️ 但控制台有 ${errs.length}+ 条错误（${errs.map((e) => String(e.message).slice(0, 80)).join(' | ')}）——页面可能已崩溃/部分未渲染，用 read_browser 看完整错误后再下结论`
+          : ''
+        return { nodeId: hit.nodeId, ok: true, url: safeURL(hit.entry), detail: `条件已满足（等待 ${Date.now() - started}ms）${errNote}` }
+      }
     } catch { /* 页面跳转瞬间可能失败，继续轮询 */ }
     if (Date.now() - started >= timeoutMs) {
       return { nodeId: hit.nodeId, ok: false, url: safeURL(hit.entry), detail: `等待超时（${timeoutMs}ms）：${cond.text ? `文本「${cond.text}」` : ''}${cond.selector ? `选择器 ${cond.selector}` : ''} 未出现` }

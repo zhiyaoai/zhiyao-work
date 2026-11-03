@@ -344,7 +344,7 @@ function TemplateForm({
             value={name}
             onChange={(e) => setName(e.target.value)}
             className="settings-input"
-            placeholder="代码审查"
+            placeholder="定妆模版"
           />
         </Field>
         <div className="grid grid-cols-2 gap-3">

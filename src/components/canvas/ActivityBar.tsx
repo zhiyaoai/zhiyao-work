@@ -1,5 +1,5 @@
 ﻿import { useEffect, useState } from 'react'
-import { FolderOpen, ListChecks, BrainCircuit, Search, Sun, Moon, Monitor, Beaker } from 'lucide-react'
+import { FolderOpen, ListChecks, BrainCircuit, Search, Sun, Moon, Monitor, GitBranch } from 'lucide-react'
 import { useBoardStore, type BoardSideView } from '@/store/useBoardStore'
 import { useSettingsStore } from '@/store/useSettingsStore'
 import { resolveTheme } from '@/lib/theme'
@@ -12,7 +12,7 @@ const VIEWS: Array<{ id: BoardSideView; icon: typeof FolderOpen; label: string }
   { id: 'tasks', icon: ListChecks, label: '任务' },
   { id: 'context', icon: BrainCircuit, label: '上下文' },
   { id: 'search', icon: Search, label: '搜索' },
-  { id: 'tests', icon: Beaker, label: '测试' },
+  { id: 'history', icon: GitBranch, label: '源代码管理' },
 ]
 
 /** 主题切换循环顺序（demo Rail 底部：日夜切换钮） */

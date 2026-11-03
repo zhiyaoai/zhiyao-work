@@ -225,17 +225,6 @@ function NodeStatusChip({ status, progress, retry }: { status: string; progress:
   )
 }
 
-/** 自定义子模型直连选项（2026-10 UI 反馈：多条自定义模型各自可选）。
- *  返回该类型的自定义模型条目（value = custom:<cmId> 精确寻址）；
- *  未配置时返回 undefined（渲染兜底占位项） */
-function customSubModelOptions(modelType: string | undefined): Array<{ id: string; name: string; model: string }> {
-  if (!modelType) return []
-  const st = useSettingsStore.getState()
-  return st.customModels
-    .filter((m) => m.modelType === modelType && m.model.trim() && m.baseUrl.trim())
-    .map((m) => ({ id: m.id, name: m.name, model: m.model }))
-}
-
 interface ModelOption {
   id: number
   name: string
@@ -573,16 +562,6 @@ function InlineNodeProperties({ nodeId, nodeType, data }: {
                       {m.name}
                     </option>
                   ))}
-                  {/* 自定义子模型直连（设置页配置；OpenAI 兼容，多条各自可选） */}
-                  {customSubModelOptions(modelType).length > 0 && (
-                    <>
-                      {customSubModelOptions(modelType).map((cm) => (
-                        <option key={cm.id} value={`custom:${cm.id}`} className={t.option}>
-                          {cm.name}（自定义直连）
-                        </option>
-                      ))}
-                    </>
-                  )}
                 </select>
               ) : (
                 <select
@@ -591,11 +570,6 @@ function InlineNodeProperties({ nodeId, nodeType, data }: {
                   className={`flex-1 min-w-0 rounded-lg px-2 py-1 text-[11px] focus:outline-none truncate ${t.select}`}
                 >
                   <option value="" className={t.option}>暂无{modelType}模型</option>
-                  {customSubModelOptions(modelType).map((cm) => (
-                    <option key={cm.id} value={`custom:${cm.id}`} className={t.option}>
-                      {cm.name}（自定义直连）
-                    </option>
-                  ))}
                 </select>
               )}
 

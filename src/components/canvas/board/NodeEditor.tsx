@@ -9,6 +9,8 @@ import { CodeEditor } from '@/components/EditorArea/CodeEditor'
 import { MarkdownEditor } from '@/components/EditorArea/MarkdownEditor'
 import { ImageViewer, isImageFile } from '@/components/EditorArea/ImageViewer'
 import { OfficeViewer, isOfficeFile, isExcelFile, isWordFile } from '@/components/EditorArea/OfficeViewer'
+import { MindView } from './nodes/OfficeViews'
+import { isBinaryOfficeFile, extOfOfficeFile } from '@/store/useAppStore'
 import { canvasToast } from '../toast'
 
 /* ──────────────────────────────────────────────── */
@@ -16,10 +18,15 @@ import { canvasToast } from '../toast'
 /** 自动保存 debounce 间隔：编辑停顿后落盘（与 doc 节点「失焦落盘」心智一致） */
 const AUTOSAVE_MS = 1500
 
-/** 二进制办公文档判定（走 Univer/PptEditor 嵌入的可编辑类型） */
-const isXlsx = (p: string) => /\.(xlsx|xls|xlsm)$/i.test(p)
-const isDocx = (p: string) => /\.docx$/i.test(p)
-const isPptx = (p: string) => /\.pptx?$/i.test(p)
+/** 等数据态兜底超时：openFile 读取通道异常挂起（如无 project 时 base64 恒
+ *  undefined）时转圈永不结束——8s 后转「无法读取」提示，不再无限转圈。 */
+const CONTENT_WAIT_TIMEOUT_MS = 8000
+
+/** 嵌入可编辑的二进制判定：与读取侧（useAppStore.isBinaryOfficeFile）同一份清单。
+ *  历史教训（2026-11-03 转圈 bug）：此处曾自带 isXlsx/isDocx 正则副本，与读取侧
+ *  BINARY_OFFICE_EXTS 漂移——.doc 读取按二进制进 binaryContents，渲染却落文本
+ *  分支等 fileContents（key 恒 undefined）→ 节点永久转圈。判定收敛到唯一源。 */
+const isEmbeddableBinary = isBinaryOfficeFile
 
 /**
  * 节点内直接编辑器（节点即编辑器模型 / PRD §5.2）
@@ -52,7 +59,7 @@ export function NodeEditorEmbed({ path, suspended }: { path: string; suspended?:
     if (!dirtyRef.current) return
     dirtyRef.current = false
     try {
-      if (isXlsx(path) || isDocx(path) || isPptx(path)) {
+      if (isEmbeddableBinary(path) && extOfOfficeFile(path) !== 'xmind') {
         await flushEditor(path)
         await saveBinaryFile(path)
       } else {
@@ -87,6 +94,19 @@ export function NodeEditorEmbed({ path, suspended }: { path: string; suspended?:
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  /* 等数据态兜底：openFile 读取通道挂起（无 project / IPC 异常）时转圈无终点。
+   *  8s 超时后按通道显示「无法读取」——二进制通道先看 binaryErrors（openFile
+   *  失败即写入，含真实错误信息），文本通道超时提示（错误信息文本侧没有记录位）。
+   *  钩子必须在 suspended 条件 return 之前（React 钩子序稳定），suspended 翻转
+   *  只切换渲染分支，不增减钩子数。 */
+  const [waitTimedOut, setWaitTimedOut] = useState(false)
+  useEffect(() => {
+    setWaitTimedOut(false)
+    if (binaryContents[path] !== undefined || fileContents[path] !== undefined) return
+    const timer = setTimeout(() => setWaitTimedOut(true), CONTENT_WAIT_TIMEOUT_MS)
+    return () => clearTimeout(timer)
+  }, [path, binaryContents[path], fileContents[path]])
+
   if (suspended) {
     return (
       <div className="flex h-full items-center justify-center text-[11px] text-zy-text-dim">
@@ -95,8 +115,8 @@ export function NodeEditorEmbed({ path, suspended }: { path: string; suspended?:
     )
   }
 
-  /* 二进制办公文档：Univer / PptEditor（等 base64 就绪） */
-  if (isXlsx(path) || isDocx(path) || isPptx(path)) {
+  /* 二进制办公文档：Univer / PptEditor（等 base64 就绪）——判定与读取侧同源 */
+  if (isEmbeddableBinary(path)) {
     const base64 = binaryContents[path]
     if (base64 === undefined) {
       const err = binaryErrors[path]
@@ -107,6 +127,8 @@ export function NodeEditorEmbed({ path, suspended }: { path: string; suspended?:
               <span className="text-[11px] text-zy-danger">无法读取文档</span>
               <span className="text-[10px] text-zy-text-dim">{err}</span>
             </>
+          ) : waitTimedOut ? (
+            <span className="text-[11px] text-zy-danger">无法读取文档（读取超时）</span>
           ) : (
             <Loader2 className="h-4 w-4 animate-spin text-zy-text-dim" />
           )}
@@ -115,9 +137,19 @@ export function NodeEditorEmbed({ path, suspended }: { path: string; suspended?:
     }
     // flex column 容器：UniverEditor/PptEditor 根节点均为 flex-1 min-h-0，
     // 在普通 block 容器中高度塌 0 → 只渲染工具栏、无画布（旧版同类问题复现）
+    const ext = extOfOfficeFile(path)
+    const isPptKind = ext === 'pptx' || ext === 'ppt'
+    // xmind 无嵌入编辑器（Univer/PptEditor 都不承载）→ 只读 MindView（自管 base64 读取）
+    if (ext === 'xmind') {
+      return (
+        <div className="nowheel nodrag h-full min-h-0">
+          <MindView path={path} />
+        </div>
+      )
+    }
     return (
       <div className="nowheel nodrag flex h-full min-h-0 flex-col">
-        {isPptx(path) ? (
+        {isPptKind ? (
           <PptEditor path={path} base64={base64} onChange={(b64) => { updateBinaryContent(path, b64); scheduleSave() }} />
         ) : (
           <UniverEditor path={path} base64={base64} onChange={(b64) => { updateBinaryContent(path, b64); scheduleSave() }} />
@@ -131,7 +163,11 @@ export function NodeEditorEmbed({ path, suspended }: { path: string; suspended?:
   if (text === undefined) {
     return (
       <div className="flex h-full items-center justify-center">
-        <Loader2 className="h-4 w-4 animate-spin text-zy-text-dim" />
+        {waitTimedOut ? (
+          <span className="text-[11px] text-zy-danger">无法读取文件（读取超时）</span>
+        ) : (
+          <Loader2 className="h-4 w-4 animate-spin text-zy-text-dim" />
+        )}
       </div>
     )
   }

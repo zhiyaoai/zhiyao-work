@@ -134,7 +134,7 @@ export interface ClosedRecord {
 }
 
 /** 左侧栏视图 */
-export type BoardSideView = 'files' | 'tasks' | 'context' | 'search' | 'tests'
+export type BoardSideView = 'files' | 'tasks' | 'context' | 'search' | 'history'
 
 /** 8px 网格吸附（对齐画板 22px 点阵，拖拽由 React Flow snapGrid 处理） */
 export const SNAP = 8
@@ -1025,11 +1025,19 @@ export const useBoardStore = create<BoardState>()((set, get) => ({
       // 旧节点的旧尺寸/旧位置是持久化数据而非待修 bug；手动整理走「整理文件节点布局」
       nodes: data.nodes
         .filter((n) => (n.data as { kind?: string } | undefined)?.kind !== 'flow')
-        .map((n) =>
-          n.type === 'wf' && wfRoot
+        .map((n) => {
+          // generating 残留复位（2026-11-03 转圈 bug 第三道保险）：app 崩溃/强杀
+          // 时防抖落盘没来得及跑运行时态剔除，generating:true 会固化进 .zyboard
+          // ——hydrate 原样信任后节点永久「生成中」转圈（重启也不好的形态之一）。
+          // 瞬态一律不信存档：加载即复位，未完成的生成由用户重开节点/重新生成。
+          if ((n.data as { generating?: boolean })?.generating) {
+            const d = { ...(n.data as Record<string, unknown>), generating: false, streamText: undefined }
+            n = { ...n, data: d as typeof n.data }
+          }
+          return n.type === 'wf' && wfRoot
             ? ({ ...n, selected: false, data: rebaseNodeDataMedia(n.data as Record<string, unknown>, wfRoot) as BoardNodeData } as BoardNode)
-            : ({ ...n, selected: false } as BoardNode),
-        ),
+            : ({ ...n, selected: false } as BoardNode)
+        }),
       edges: data.edges.map(reviveEdge),
       closedRecords: data.closedRecords,
       viewport: data.viewport,

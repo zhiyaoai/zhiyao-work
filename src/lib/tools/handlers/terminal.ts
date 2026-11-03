@@ -473,7 +473,8 @@ export async function terminalHandler(ctx: ToolCtx): Promise<ToolResult> {
       case 'run_tests': {
         // P6②（gap-roadmap）：结构化测试运行——detectTestFramework 识别框架，
         // buildTestCommand 三粒度组装，parseTestOutput 提取 pass/fail/skip 与失败清单。
-        // 与测试面板（TestPanel）同一内核；结果结构化返回供 AI 修复循环直接使用
+        // 独立测试面板已于 2026-10-30 删除（用户决策：竞品形态=测试融进对话流）；
+        // 本工具是 AI 自我验证的眼睛（修完代码自动跑测试、红了自己接着修），保留。
         const scope = (argStr(args, 'scope') ?? 'all').trim().toLowerCase()
         const file = (argStr(args, 'file') ?? '').trim()
         const pattern = (argStr(args, 'pattern') ?? '').trim()

@@ -291,23 +291,8 @@ export const useFlowGraphStore = create<FlowExecStore>((set, get) => {
       executingNodeIds: [...new Set([...s.executingNodeIds, ...nodeIdsToRun])],
     }))
 
-    // 自定义子模型直连配置（modelId="custom"/"custom:<cmId>" 的节点按类型取用；
-    // OpenAI 兼容，不消耗积分）。从扁平自定义模型列表按 modelType 构建可寻址映射：
-    // - key = 类型（text/image/video/audio）→ 该类型第一条配置完整的（裸 "custom" 回退用）
-    // - key = "custom:<cmId>" → 精确寻址某条自定义模型（多条自定义模型各自可选）
-    const st = useSettingsStore.getState()
-    const customModels: Record<string, { model: string; base_url: string; api_key: string }> = {}
-    for (const kind of ['text', 'image', 'video', 'audio'] as const) {
-      const cm = st.customModels.find((m) => m.modelType === kind && m.model.trim() && m.baseUrl.trim())
-      if (cm) {
-        customModels[kind] = { model: cm.model.trim(), base_url: cm.baseUrl.trim(), api_key: cm.apiKey }
-      }
-    }
-    for (const cm of st.customModels) {
-      if (cm.model.trim() && cm.baseUrl.trim()) {
-        customModels[`custom:${cm.id}`] = { model: cm.model.trim(), base_url: cm.baseUrl.trim(), api_key: cm.apiKey }
-      }
-    }
+    // 自定义子模型直连已退役（2026-11-03）：生成节点恒用后台 ModelConfig，
+    // custom_models 不再构建上报（原为 modelId="custom"/"custom:<cmId>" 节点直连用）
 
     // P2-5：注册取消器——cancelExec() abort 此 fetch（SSE 断开，后端感知断连）
     const seq = ++execSeq

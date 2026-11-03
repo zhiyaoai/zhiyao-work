@@ -198,6 +198,36 @@ async function gatherRelatedContext(anchors: string[], currentPath: string): Pro
 }
 
 /**
+ * 组装补全 user prompt（与后端 chat.py code_completion 的 user_prompt 同构）：
+ * related 块（若有）+ 代码围栏 prefix<CURSOR>suffix。
+ */
+function buildCompletionPrompt(
+  prefix: string,
+  suffix: string,
+  related: RelatedSnippet[],
+  language: string,
+): string {
+  let relatedBlock = ''
+  if (related.length) {
+    const parts: string[] = []
+    for (const item of related.slice(0, 8)) {
+      if (item.path && item.snippet) parts.push(`--- ${item.path} ---\n${item.snippet}`)
+    }
+    if (parts.length) {
+      relatedBlock = (
+        '<related_files>\n' + parts.join('\n') + '\n</related_files>\n'
+        + 'Snippets above are related definitions from this project. '
+        + 'Prefer consistency with existing signatures and naming.\n'
+      )
+    }
+  }
+  return (
+    `${relatedBlock}\`\`\`${language}\n${prefix}<CURSOR>${suffix}\n\`\`\`\n`
+    + 'Complete the code at <CURSOR>.'
+  )
+}
+
+/**
  * 调用后端补全 API（P0：附 related 跨文件上下文）
  */
 async function fetchCompletion(
@@ -214,7 +244,54 @@ async function fetchCompletion(
   // 获取当前选中的模型 ID
   const settings = useSettingsStore.getState()
   const rawModelId = settings.selectedModelId
-  if (rawModelId === null || rawModelId === 'custom') return ''
+
+  // ── BYOK 直连（2026-11-02 修订 9）：自定义模型不再静默禁用补全——
+  // pFetch 走主进程代理（绕渲染层 CORS）；失败静默返回空，与后端 completion
+  // 端点同语义："尽力而为"，编辑器不因补全失败打扰用户 ──
+  if (rawModelId === 'custom') {
+    const cm = settings.customModels.find((m) => m.modelType === 'chat' && m.model.trim() && m.baseUrl.trim())
+    if (!cm) return ''
+    try {
+      const base = cm.baseUrl.trim().replace(/\/+$/, '')
+      const url = /\/v\d+$/.test(base) ? `${base}/chat/completions` : `${base}/v1/chat/completions`
+      const systemPrompt = (
+        `You are a code completion engine. The user is editing a ${language} file. `
+        + 'Complete the code at the cursor position. '
+        + 'Output ONLY the completion text that should be inserted at <CURSOR>. '
+        + 'Do not repeat the code before the cursor. Do not add markdown code fences. '
+        + 'Do not add explanations. Keep it concise (1-3 lines typically).'
+      )
+      const userContent = buildCompletionPrompt(prefix, suffix, related, language)
+      // 修订 9：走 pFetch（Electron 下主进程代理，绕渲染层 CORS——网关无
+      // CORS 头时渲染层 fetch "Failed to fetch"）；失败静默返回空
+      const { pFetch } = await import('./canvas/directExecutor')
+      const r = await pFetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${cm.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: cm.model.trim(),
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userContent },
+          ],
+          max_tokens: 128,
+          temperature: 0.2,
+          stream: false,
+        }),
+        signal,
+      })
+      if (!r.ok) return ''
+      const j = r.json as { choices?: Array<{ message?: { content?: string } }> } | null
+      return (j?.choices?.[0]?.message?.content ?? '').replace(/^```[\w]*\n?|```$/g, '').trim()
+    } catch {
+      return ''
+    }
+  }
+
+  if (rawModelId === null) return ''
 
   // Auto 模式：解析为实际模型 ID（优先默认模型，否则选倍率最低的）
   let modelId: number
