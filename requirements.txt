@@ -1,0 +1,34 @@
+fastapi>=0.110.0
+uvicorn[standard]>=0.27.0
+# P0 修复（2026-10）：SQLAlchemy 2.0.30 及以下与 aiomysql>=0.3.0 不兼容——
+# pool_pre_ping 的 do_ping 按旧签名调 ping()，aiomysql 0.3 起 reconnect 参数为必填
+# 位置参数，导致所有查库请求 TypeError 500（空连接池首次连接不触发，复用连接必炸，
+# 表现为"新环境正常、跑一会儿全 500"）。2.0.31 起 dialect 已适配新签名。
+SQLAlchemy>=2.0.31
+# SQLAlchemy asyncio 的协程桥接：SQLAlchemy 仅在 Windows/macOS/ARM 自动安装 greenlet，
+# Linux x86_64 不自动装——服务器部署后所有异步 db 操作报
+# "the greenlet library is required to use this function"，必须显式声明
+greenlet>=3.1.0
+aiomysql>=0.2.0
+PyMySQL>=1.1.0
+PyJWT>=2.8.0
+bcrypt>=4.1.2
+pydantic>=2.6.0
+pydantic-settings>=2.1.0
+python-dotenv>=1.0.0
+python-multipart>=0.0.9
+email-validator>=2.1.0
+httpx>=0.27.0
+# Work 模式办公工具（2026-10 架构下沉：办公引擎全部本地化到客户端——
+# 解析 SheetJS/jszip/pdfjs、编辑 SheetJS/jszip XML、图表 Canvas、
+# 旧格式转换 SheetJS + 本机 Office COM）。云端仅保留 web_search（httpx），
+# 无任何文档处理依赖
+
+# MCP 协议（SSE 客户端）
+httpx-sse>=0.4.0
+# MCP env 等敏感字段对称加密
+cryptography>=42.0.0
+# token 精确估算（替代 len//3 粗略估算，未安装时自动回退）
+tiktoken>=0.7.0
+# 画板成片节点（stitch）：ffmpeg 静态二进制（串接/转场/调色，免系统安装）
+imageio-ffmpeg>=0.5.1
