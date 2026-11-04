@@ -320,7 +320,11 @@ function resolveNodeInputs(
     texts, image_url: imageUrl, image_urls: imageUrls,
     character_refs: characterRefs, style_refs: styleRefs,
     scene_refs: sceneRefs, prop_refs: propRefs,
-    reference_imgs: [...propRefs, ...sceneRefs, ...referenceImgs],
+    // 如实上报：reference_imgs 只装真正的 reference 边。scene/prop 折叠进参考桶
+    // 是服务端 canvas_executor 的职责（merge 后下发 provider）——客户端再合
+    // 一份是 10 月直连网关时代的残留，两边都合 → 同图双份污染日志与请求体，
+    // 人与 AI 对账全被误导（2026-11-04 用户实证 #4/#5 同图两行）
+    reference_imgs: referenceImgs,
     continuity_url: continuityUrl,
     video_url: videoUrl, audio_url: audioUrl,
     shots,
