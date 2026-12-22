@@ -457,9 +457,9 @@ export function createDemoProject(): ProjectHandle {
     'src/main.ts': `// 应用入口\nimport { createApp } from './app'\n\nconst app = createApp({\n  name: 'ZhiYaoAI',\n  version: '0.1.0',\n})\n\napp.start()\n`,
     'src/app.ts': `// 应用核心\nexport interface AppConfig {\n  name: string\n  version: string\n}\n\nexport function createApp(config: AppConfig) {\n  return {\n    config,\n    start() {\n      console.log(\`启动 \${config.name} v\${config.version}\`)\n    },\n  }\n}\n`,
     'src/utils/math.ts': `// 数学工具\nexport function add(a: number, b: number): number {\n  return a + b\n}\n\nexport function multiply(a: number, b: number): number {\n  return a * b\n}\n`,
-    'package.json': `{\n  "name": "zhiyaoai-demo",\n  "version": "0.1.0",\n  "type": "module"\n}\n`,
+    'package.json': `{\n  "name": "zywork-demo",\n  "version": "0.1.0",\n  "type": "module"\n}\n`,
   }
-  const tree: FileNode = { name: 'zhiyaoai-demo', path: '.', kind: 'dir', children: [] }
+  const tree: FileNode = { name: 'zywork-demo', path: '.', kind: 'dir', children: [] }
   const dirs = new Map<string, FileNode>()
   dirs.set('.', tree)
   type DirNode = FileNode & { children: FileNode[] }
@@ -485,7 +485,7 @@ export function createDemoProject(): ProjectHandle {
   }
   sortTree(tree)
   return {
-    name: 'zhiyaoai-demo',
+    name: 'zywork-demo',
     mode: 'upload',
     tree,
     isGit: true,
