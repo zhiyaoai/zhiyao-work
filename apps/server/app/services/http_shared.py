@@ -22,7 +22,7 @@ BROWSER_UA = (
 def _extract_origin(base_url: str) -> str:
     """从 base_url 中提取 origin（协议+域名+端口），不含路径。
 
-    例如：https://tokenrhythm.studio/v1 → https://tokenrhythm.studio
+    例如：https://api.openai.com/v1 → https://api.openai.com
     """
     parsed = urlparse(base_url)
     return f"{parsed.scheme}://{parsed.netloc}"

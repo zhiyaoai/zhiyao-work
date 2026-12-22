@@ -6,7 +6,7 @@
  * zywork config logout             退出登录
  */
 import chalk from 'chalk'
-import { loadConfig, saveConfig, DEFAULT_SERVER } from '../utils/config.js'
+import { loadConfig, saveConfig } from '../utils/config.js'
 
 export function configGetCommand(): void {
   const config = loadConfig()

@@ -9,8 +9,11 @@ import { join, dirname } from 'node:path'
 /** 配置文件路径 */
 const CONFIG_PATH = join(homedir(), '.zycoderc')
 
-/** 默认远程后端地址 */
-export const DEFAULT_SERVER = 'https://zycodeserver.zhiyaow.cn'
+/**
+ * 默认后端地址（本地开发）。
+ * 连接其他部署时用 `zywork config set server <url>` 覆盖。
+ */
+export const DEFAULT_SERVER = 'http://localhost:8000'
 
 /** 配置文件结构 */
 export interface ZyWorkConfig {

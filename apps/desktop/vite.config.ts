@@ -6,8 +6,9 @@ import path from 'node:path'
 // ZyWork 配置
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
-  // 代理目标：从 .env 读取，默认 tokenrhythm.studio
-  const llmBaseUrl = env.VITE_DEFAULT_LLM_BASE_URL || 'https://tokenrhythm.studio/v1'
+  // 代理目标：从 .env 读取，未配置时用 OpenAI 官方地址兜底
+  // （实际转发目标由请求头 X-Target-BaseURL 动态决定，这里只是默认值）
+  const llmBaseUrl = env.VITE_DEFAULT_LLM_BASE_URL || 'https://api.openai.com/v1'
   const proxyTarget = llmBaseUrl.replace(/\/v1\/?$/, '')
 
   // HTTPS 开关：开启后 dev server 用自签证书，使局域网 IP 也成为"安全上下文"，

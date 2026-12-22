@@ -10,7 +10,7 @@ import chalk from 'chalk'
 import inquirer from 'inquirer'
 import ora from 'ora'
 import { post, get } from '../api/client.js'
-import { saveConfig, loadConfig, DEFAULT_SERVER } from '../utils/config.js'
+import { saveConfig, loadConfig } from '../utils/config.js'
 
 interface EmailSendResponse {
   dev_code?: string

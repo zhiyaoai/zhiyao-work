@@ -38,11 +38,13 @@ npm link
 
 ## 配置
 
-CLI 的配置保存在用户主目录（不随仓库提交）。后端地址在首次 `login` 时指定，或通过 `config set` 修改：
+CLI 的配置保存在用户主目录 `~/.zycoderc`（不随仓库提交）。默认连接 `http://localhost:8000`，指向其他后端时用：
 
 ```bash
-zywork config set apiBase http://localhost:8000/api
+zywork config set server http://localhost:8000
 ```
+
+> 只填服务根地址，`/api/client` 由 CLI 自动拼接。
 
 ## 目录结构
 
