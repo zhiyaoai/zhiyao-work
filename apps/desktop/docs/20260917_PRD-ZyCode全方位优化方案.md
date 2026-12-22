@@ -1,4 +1,4 @@
-# ZyCode 全方位优化方案 PRD：问题修复 / 代码规范 / 请求响应 / AI 工具链 / Prompt 体系
+﻿# ZyCode 全方位优化方案 PRD：问题修复 / 代码规范 / 请求响应 / AI 工具链 / Prompt 体系
 
 | 字段 | 值 |
 |---|---|
@@ -77,7 +77,7 @@ ZyCode 是一款对标 Trae 的「AI 驱动全能工作台」，采用三端分�
 ### 2.1 顶层结构现状
 
 ```
-Zycode_project/
+zywork-legacy/
 ├── ZyCode/                  # 客户端（Electron + React）
 ├── Zy-code-admin/           # 管理后台（Vue）
 ├── Zycode-server/           # 后端（FastAPI）
