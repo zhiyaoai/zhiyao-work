@@ -29,7 +29,7 @@ class ModelConfigBase(BaseModel):
     max_poll_duration: int = Field(600, description="异步任务最大轮询时长（秒）")
     capabilities: Optional[dict] = Field(
         None,
-        description='能力矩阵（image/video 专用）：{"aspect_ratios":["16:9"],"resolutions":["720p"],"durations":["5"],"support_audio":false}，null=前端默认枚举',
+        description='能力矩阵（image/video 专用）：{"aspect_ratios":["16:9"],"resolutions":["720p"],"durations":["5"],"size_values":["1024x1024"],"max_ref_images":8,"support_audio":false}，null=前端默认枚举；max_ref_images=图生图参考图上限（默认 8）',
     )
     extra_params: Optional[dict] = Field(
         None,

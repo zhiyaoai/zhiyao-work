@@ -18,6 +18,7 @@ from app.config import settings
 from .base import (
     ExecutionResult,
     NodeExecutor,
+    _prune_ref_lines,
     collect_video_inputs,
     local_url_to_data_uri,
     map_duration,
@@ -84,7 +85,8 @@ class OpenAICompatProvider(NodeExecutor):
         文生图：POST /images/generations  — 字段 {model, prompt, n, size?}
         单图编辑：POST /images/edits      — 字段 {model, prompt, image(str), n, size?}
         多图融合：POST /images/edits      — 字段 {model, prompt, image(list[str]), n, size?}
-                    image 数组顺序对应 prompt 中 reference_notes 的"图1""图2""图3"（最多 3 张）
+                    image 数组顺序对应 prompt 绑定区「图片N」编号
+                    （上限动态：capabilities.max_ref_images，默认 8）
 
         注意：OpenAI 标准 /images/edits 不支持 character_image/style_image 等私有扩展字段
         （这些仅 cyberbara/agnes 等私有协议支持）。本 provider 把所有参考图（角色/道具/场景/
@@ -95,6 +97,10 @@ class OpenAICompatProvider(NodeExecutor):
             "Content-Type": "application/json",
         }
         nd = node_data or {}
+        # 能力矩阵注入（2026-11-07）：provider 级 capabilities 合入 node_data，
+        # _map_size 据此做 size 白名单钳制（调用方 node_data 不该也没必要带）
+        if self.capabilities and not nd.get("_capabilities"):
+            nd = {**nd, "_capabilities": self.capabilities}
 
         # P0-1：按 edgeType 分桶的上游图片（对标 Midjourney --cref/--sref）
         character_refs = resolved_inputs.get("character_refs") or []
@@ -126,6 +132,21 @@ class OpenAICompatProvider(NodeExecutor):
         # 后端不再编织 local_notes 前缀；image 数组顺序 = prompt 中「图N」序号（前端已对齐）
         final_prompt = prompt or ""
 
+        # 参考图上限（2026-11-09 动态化）：capabilities.max_ref_images 按模型配置
+        # （gpt-image-1 官方 16 张、Nano Banana Pro 4-8 张、qwen-image-edit 多图），
+        # 未配置默认 8——旧硬编码 3 已过时且错配所有模型。超限截断（合并序即优先级：
+        # 角色 > 场景/道具/参考 > 风格）必须同步裁剪发送副本的绑定区声明与正文
+        # @图片N 引用，否则模型按声明去找未上传的图（显示=发送协议的自洽要求）。
+        # 只改发送副本，节点 prompt 真源不动。
+        try:
+            max_refs = int(nd.get("_capabilities", {}).get("max_ref_images", 8))
+        except (TypeError, ValueError):
+            max_refs = 8
+        max_refs = max(1, max_refs)
+        if len(edit_images) > max_refs:
+            final_prompt = _prune_ref_lines(final_prompt, max_refs)
+            edit_images = edit_images[:max_refs]
+
         # P0-2：变体数量（对标 Midjourney 2×2 网格），默认 1，限制 1-4
         try:
             num_variants = int(nd.get("numVariants", 1))
@@ -146,9 +167,9 @@ class OpenAICompatProvider(NodeExecutor):
             payload["size"] = size
 
         if is_image_edit:
-            # image 字段：单图传 str，多图传 list（最多 3 张，超出按优先级截断：角色>场景/道具>风格）
+            # image 字段：单图传 str，多图传 list（上限已在上方按 max_ref_images 截断）
             if len(edit_images) > 1:
-                payload["image"] = edit_images[:3]
+                payload["image"] = edit_images
             else:
                 payload["image"] = edit_images[0]
             endpoint = "/images/edits"
@@ -159,13 +180,6 @@ class OpenAICompatProvider(NodeExecutor):
         try:
             async with httpx.AsyncClient(timeout=180) as client:
                 resp = await client.post(url, json=payload, headers=headers)
-                # 图生图降级链：/images/edits 是 OpenAI 标准改图路由，但多数聚合中转池
-                # 未实现该路由（404），只在 /images/generations 上支持非标准 image 字段
-                # （图生图方言）。edits 404 → 原样带 image 字段重试 generations。
-                if resp.status_code == 404 and is_image_edit:
-                    fallback_url = f"{self.base_url}/images/generations"
-                    resp = await client.post(fallback_url, json=payload, headers=headers)
-                    endpoint = "/images/generations (图生图降级)"
                 if resp.status_code >= 400:
                     body = resp.text[:500]
                     hint = ""
@@ -188,9 +202,13 @@ class OpenAICompatProvider(NodeExecutor):
                 if u:
                     img_urls.append(u)
             if not img_urls:
+                # 2026-11-07 用户定稿：只做标准 OpenAI 协议——同步返 data[{url|b64_json}]。
+                # 异步任务方言（收单排队响应 {id,status:"queued"}、file 内部路径等）
+                # 已整体移除，此类网关行为反馈给网关修正，不做试探适配
                 return ExecutionResult(
                     status="error", node_type="image",
-                    error=f"API 未返回图片数据: {str(data)[:200]}",
+                    error=f"API 未返回图片数据（OpenAI 标准应同步返回 data[].url/b64_json；"
+                          f"若网关返回任务单/排队响应，属网关偏离协议，请反馈网关）: {str(data)[:200]}",
                 )
             return ExecutionResult(
                 status="success",
@@ -205,6 +223,13 @@ class OpenAICompatProvider(NodeExecutor):
         except Exception as e:
             return ExecutionResult(status="error", node_type="image", error=str(e))
 
+    # ─────────── 2026-11-07 用户定稿：方言适配整体下线 ───────────
+    # 此前为 damodel 等聚合中转池做的异步任务降级（_detect_async_task_id 识别
+    # 排队收单、_poll_image_task 五端点试探轮询、_collect_image_urls file 内部
+    # 路径方言）已整体移除——产品只做标准 OpenAI 协议（同步返 data[].url/b64_json），
+    # 网关偏离协议的行为（排队响应/静默丢字段/内部路径产物）反馈网关修正，不掺
+    # 试探逻辑增加复杂度。cyberbara/agnes/seedance 等显式 protocol 分支不受影响。
+
     @staticmethod
     def _map_size(node_data: dict[str, Any]) -> str | None:
         """根据节点 aspectRatio/resolution 映射到 size 字符串（如 '1024x1024'）。
@@ -213,6 +238,11 @@ class OpenAICompatProvider(NodeExecutor):
         这里统一输出 'WxH'，由服务端兼容处理。
         比例 miss 时按"短边=基数"数学展开兜底（此前 miss 静默丢弃 size——
         后台 capabilities 自定义枚举如 21:9 直接失去尺寸控制）。
+
+        能力矩阵钳制（2026-11-07 网关反馈）：capabilities.size_values 非空时，
+        映射结果必须落在白名单内——就近吸附（按面积差最小的枚举值），
+        防止网关对白名单外 size 静默回退默认值（用户实测 2048x1152 被
+        丢导致 2K 请求输出 1344x768）。
         """
         ar = (node_data.get("aspectRatio") or "").strip()
         res = (node_data.get("resolution") or "1024").strip()
@@ -233,17 +263,41 @@ class OpenAICompatProvider(NodeExecutor):
             "9:21": (str(int(int(base) * 9 / 21)), base),
         }
         dims = ar_map.get(ar)
+        size: str | None = None
         if dims:
-            return f"{dims[0]}x{dims[1]}"
-        # 未知比例：按 W:H 数值解析数学展开，仍解析不了才丢弃 size
-        m = re.fullmatch(r"(\d+):(\d+)", ar)
-        if not m:
-            return None
-        w, h = int(m.group(1)), int(m.group(2))
-        short = int(base)
-        if w >= h:
-            return f"{short}x{max(1, round(short * h / w))}"
-        return f"{max(1, round(short * h / w))}x{short}"
+            size = f"{dims[0]}x{dims[1]}"
+        else:
+            # 未知比例：按 W:H 数值解析数学展开，仍解析不了才丢弃 size
+            m = re.fullmatch(r"(\d+):(\d+)", ar)
+            if not m:
+                return None
+            w, h = int(m.group(1)), int(m.group(2))
+            short = int(base)
+            if w >= h:
+                size = f"{short}x{max(1, round(short * h / w))}"
+            else:
+                size = f"{max(1, round(short * h / w))}x{short}"
+
+        # ── 能力矩阵钳制：size_values 白名单内就近吸附 ──
+        caps = node_data.get("_capabilities") or {}
+        allowed: list[str] = [s for s in (caps.get("size_values") or []) if isinstance(s, str)]
+        if size and allowed and size not in allowed:
+            def _area(s: str) -> float:
+                mm = re.fullmatch(r"(\d+)[x*](\d+)", s.strip())
+                return int(mm.group(1)) * int(mm.group(2)) if mm else 0.0
+            def _ratio(s: str) -> float:
+                mm = re.fullmatch(r"(\d+)[x*](\d+)", s.strip())
+                return int(mm.group(1)) / int(mm.group(2)) if mm else 1.0
+            # auto 是最后兜底（网关自选）而非首选——就近吸附优先保留画幅比
+            concrete = [s for s in allowed if re.fullmatch(r"(\d+)[x*](\d+)", s.strip())]
+            if concrete:
+                # 先按画幅比就近，再按面积就近（比例错=构图错，比分辨率错更严重）
+                target_ratio = _ratio(size)
+                best = min(concrete, key=lambda s: (abs(_ratio(s) - target_ratio), abs(_area(s) - _area(size))))
+                return best
+            if "auto" in allowed:
+                return "auto"
+        return size
 
     async def _gen_audio(self, prompt: str, resolved_inputs: dict[str, Any],
                          node_data: dict[str, Any] | None = None) -> ExecutionResult:
@@ -253,6 +307,10 @@ class OpenAICompatProvider(NodeExecutor):
             "Content-Type": "application/json",
         }
         nd = node_data or {}
+        # 能力矩阵注入（2026-11-07）：provider 级 capabilities 合入 node_data，
+        # _map_size 据此做 size 白名单钳制（调用方 node_data 不该也没必要带）
+        if self.capabilities and not nd.get("_capabilities"):
+            nd = {**nd, "_capabilities": self.capabilities}
         # 上游文本作为合成内容，fallback 到 prompt
         upstream_texts = resolved_inputs.get("texts", [])
         text_content = "\n".join([t for t in upstream_texts if t]) or prompt or "请生成语音内容"
@@ -314,6 +372,10 @@ class OpenAICompatProvider(NodeExecutor):
             "Content-Type": "application/json",
         }
         nd = node_data or {}
+        # 能力矩阵注入（2026-11-07）：provider 级 capabilities 合入 node_data，
+        # _map_size 据此做 size 白名单钳制（调用方 node_data 不该也没必要带）
+        if self.capabilities and not nd.get("_capabilities"):
+            nd = {**nd, "_capabilities": self.capabilities}
         base_prompt = (prompt or "").strip() or "生成一段视频"
 
         # 时间轴感知：生产级 prompt 含 [Xs-Ys] 时间轴分段（如 [0s-15s]），

@@ -100,7 +100,10 @@ async def test_all_four_construction_paths_carry_title(monkeypatch=None):
     async def fake_get_executor(model_id, custom_models=None, node_type=None):
         return executors.get(str(model_id))
 
-    async def fake_download_asset(url, assets_dir, node_type):
+    async def fake_download_asset(url, assets_dir, node_type, auth_headers=None,
+                                  title="", shot_index=None):
+        # 2026-11-04 语义化命名：_download_asset 增 title/shot_index 可选参，
+        # mock 同步兼容新签名（返回值形态不变——本地相对路径）
         return "design/assets/fake.png"
 
     captured: dict[str, Any] = {}
@@ -191,7 +194,8 @@ async def test_upload_node_without_run_set_reuses_prefilled_title(monkeypatch=No
     async def fake_get_executor(model_id, custom_models=None, node_type=None):
         return ok_exec
 
-    async def fake_download_asset(url, assets_dir, node_type):
+    async def fake_download_asset(url, assets_dir, node_type, auth_headers=None,
+                                  title="", shot_index=None):
         return "design/assets/fake.png"
 
     captured: dict[str, Any] = {}

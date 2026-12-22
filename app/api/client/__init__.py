@@ -9,7 +9,6 @@ from app.api.client import (
     agents,
     # 系统公告拉取（w3-4 公告推送）
     announcements,
-    assets,
     auth,
     canvas,
     chat,
@@ -59,8 +58,9 @@ router.include_router(checkin.router)
 router.include_router(onboarding.router)
 # Design 工作流画板执行层
 router.include_router(canvas.router)
-# 画板资产库（角色/场景/道具/风格，跨 board 复用）
-router.include_router(assets.router)
+# 画板资产库 REST 路由已下线（2026-11-04 方案 §7）：前端零调用（全仓 grep 无一处
+# fetch），三阶段架构遗留的孤儿接口。CanvasAsset 模型保留——script_to_storyboard
+# 的角色锁定功能经 ORM 内部读写该表，不走 REST。未来做跨项目资产库时重新设计
 # 系统公告拉取（w3-4 公告推送）
 router.include_router(announcements.router)
 # 客户端版本检查（提示型更新推送；免登录）

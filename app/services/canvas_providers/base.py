@@ -56,7 +56,8 @@ class NodeExecutor:
     def __init__(self, base_url: str, api_key: str, model_name: str,
                  model_type: str, async_mode: bool = False,
                  poll_interval: int = 3, max_poll_duration: int = 600,
-                 extra_params: dict[str, Any] | None = None) -> None:
+                 extra_params: dict[str, Any] | None = None,
+                 capabilities: dict[str, Any] | None = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model_name = model_name
@@ -67,6 +68,10 @@ class NodeExecutor:
         # 附加参数（extra_params 透传，2026-11-03）：后台 ModelConfig.extra_params，
         # 发送请求时浅合并进请求体（透传各家网关非标参数）。model 不可覆盖。
         self.extra_params = extra_params or {}
+        # 能力矩阵（2026-11-07 size 钳制）：后台 ModelConfig.capabilities，
+        # 含 size_values（size 白名单）/aspect_ratios/durations 等；provider
+        # execute 时合入 node_data._capabilities 供 _map_size 等消费
+        self.capabilities = capabilities or {}
 
     def merge_extra_params(self, payload: dict[str, Any]) -> dict[str, Any]:
         """extra_params 浅合并进请求体（用户值优先；model 受保护不可覆盖）。
@@ -156,19 +161,26 @@ def extract_output_url(data: dict[str, Any]) -> str | None:
 
 
 def resolve_local_path(url: str) -> str | None:
-    """本地引用 URL → 文件系统路径。两种形态（原 3 处重复实现的内核）：
+    """本地引用 URL → 文件系统路径。三种形态（原 3 处重复实现的内核）：
     - file:///C:/Users/...（Windows 前缀修复：剥掉盘符前的 /）
+    - zyfile:///C:/Users/...（桌面端本地协议，2026-11-06 修复：此前缺失，
+      产物/上传图 zyfile 引用透传网关当 http 拉 → 网关丢弃参考图）
     - /api/client/canvas/asset?path=<URL编码绝对路径>（本地展示端点）
     非 URL 或非本地形态返回 None。
     """
     if not url:
         return None
-    if url.startswith("file:///"):
+    if url.startswith(("file:///", "zyfile:///")):
+        # 两个协议同构：scheme:///绝对路径。Windows 盘符前的 / 剥掉
+        # （urlparse 把 /C:/Users/... 的盘符识别为 path 开头斜杠）
         parsed = urlparse(url)
         lp = parsed.path
         if lp.startswith("/") and len(lp) > 2 and lp[2] == ":":
             lp = lp[1:]
-        return lp
+        # zyfile 路径段可能含 URL 编码字符（中文/空格，见 useBoardStore
+        # encodeURIComponent），解码还原真实文件系统路径
+        from urllib.parse import unquote
+        return unquote(lp)
     parsed = urlparse(url)
     if parsed.path and "/api/client/canvas/asset" in parsed.path:
         qs = parse_qs(parsed.query)
@@ -292,6 +304,57 @@ def collect_ref_images(resolved_inputs: dict[str, Any], prompt: str | None = Non
 # 绑定区行匹配（与前端 refLines.ts isRefLine 同构——Python 侧副本，用于
 # 发送时对 prompt 头部绑定区做编号重排；节点上的 prompt 原文不动）
 _REF_LINE_RE = re.compile(r"^(图片(\d+)是(?:角色|道具|场景|参考图|风格)(?:（相似度\d+%）)?：.+|音频\d+：.+|首帧锚定：.+|尾帧链：.+（.+）|延长模式：.+（.+）)$")
+
+# 头部绑定区图片声明行（v4 正则子集；首帧行无编号重排语义，仅声明行需识别）
+_REF_DECL_RE = re.compile(r"^图片(\d+)是(?:角色|道具|场景|参考图|风格)(?:（相似度\d+%）)?：.+$")
+
+
+def _prune_ref_lines(prompt: str, max_refs: int) -> str:
+    """超限截断参考图后，同步裁剪发送副本的绑定区声明与正文 @图片N 引用。
+
+    背景（2026-11-09 图生图上限动态化）：参考图超过模型上限被截断后，
+    prompt 绑定区若仍声明「图片4是风格：xxx」，模型会按声明去找一张
+    未上传的图（显示=发送协议不自洽）。本函数删掉编号 > max_refs 的
+    声明行、清洗正文指向被删编号的 @图片N 引用，并补一行截断说明让
+    模型知晓（不假装没发生过）。只改发送副本，不动节点 prompt 真源。
+
+    与 renumber_ref_lines_for_first_frame 同族：均为发送侧协议整形。
+    """
+    lines = (prompt or "").split("\n")
+    # 收集超限声明编号（只认头部连续绑定区，正文里的同格式行不动）
+    dropped: set[int] = set()
+    in_head = True
+    out: list[str] = []
+    for line in lines:
+        if in_head:
+            m = _REF_DECL_RE.match(line)
+            if m:
+                if int(m.group(1)) > max_refs:
+                    dropped.add(int(m.group(1)))
+                    continue  # 删除该声明行
+                out.append(line)
+                continue
+            if line and not _REF_LINE_RE.match(line):
+                in_head = False  # 绑定区结束（空行视为区内行容忍）
+        out.append(line)
+    if not dropped:
+        return prompt or ""
+    # 清洗正文指向被删编号的 @引用（避免把正文「@图片4」误留给模型）
+    cleaned = []
+    for line in out:
+        for no in dropped:
+            line = re.sub(r"@图片" + str(no) + r"(?!\d)", "", line)
+        cleaned.append(line)
+    # 头部补一行截断说明（模型可感知，非静默）
+    note = f"（提示：参考图超出模型上限 {max_refs} 张，已按优先级保留前 {max_refs} 张）"
+    insert_at = 0
+    for i, ln in enumerate(cleaned):
+        if not _REF_LINE_RE.match(ln):
+            insert_at = i
+            break
+    cleaned.insert(insert_at, note)
+    return "\n".join(cleaned)
+
 
 def renumber_ref_lines_for_first_frame(prompt: str) -> str:
     """尾帧/首帧图插到 image[0] 后，把 prompt 里的 @图片N 引用整体 +1 重编号。

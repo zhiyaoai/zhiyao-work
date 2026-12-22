@@ -189,6 +189,29 @@ async def _extract_thumb(path: Path, tmp_dir: Path, idx: int) -> Path | None:
     return dest if rc == 0 and dest.is_file() and dest.stat().st_size > 0 else None
 
 
+def _stitch_slug(title: str) -> str:
+    """成片节点 title → 文件名语义段（2026-11-04 产物语义化命名）。
+
+    清洗规则与 canvas_executor._slugify 同族：去 Windows 非法字符/emoji/
+    控制字符，分隔符归一连字符，截断 40 字符；空标题回退"成片"。
+    """
+    cleaned = "".join(
+        ch for ch in title
+        if not (0x1F000 <= ord(ch) <= 0x1FFFF)
+        and not (0x2600 <= ord(ch) <= 0x27BF)
+        and not (0xFE00 <= ord(ch) <= 0xFE0F)
+        and not (ord(ch) < 0x20)
+    )
+    for bad in '\\/:*?"<>|':
+        cleaned = cleaned.replace(bad, "-")
+    for sep in ("：", "·", "—", "，", "。", "？", "！", "（", "）", "(", ")", " "):
+        cleaned = cleaned.replace(sep, "-")
+    while "--" in cleaned:
+        cleaned = cleaned.replace("--", "-")
+    cleaned = cleaned.strip("-")[:40]
+    return cleaned or "成片"
+
+
 class StitchProvider(NodeExecutor):
     """成片节点：shots 桶 → 排序 → 下载 → 质检 → ffmpeg 串接。"""
 
@@ -265,7 +288,12 @@ class StitchProvider(NodeExecutor):
 
             # 分辨率归一（xfade/concat 需规格一致）：以首段为基准
             # 用 scale+pad 到偶数宽高（libx264 要求 yuv420p 偶数）
-            out_path = Path(assets_dir) / f"stitch_{uuid.uuid4().hex[:8]}.mp4"
+            # 2026-11-04 产物语义化命名：成片文件名携带成片节点 title
+            # （成片-{title}_{hex8}.mp4），与画板节点对得上；与 canvas_executor
+            # _download_asset 的 {语义}_{uuid8} 规范同族（首词“成片”便于目录聚簇）
+            out_title = str(node_data.get("title") or "").strip()
+            slug = _stitch_slug(out_title)
+            out_path = Path(assets_dir) / f"stitch-{slug}_{uuid.uuid4().hex[:8]}.mp4"
             out_path.parent.mkdir(parents=True, exist_ok=True)
             vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
             if color_match:

@@ -391,6 +391,9 @@ async def _get_executor(model_id: str | int,
             "max_poll_duration": config.max_poll_duration,
             # 附加参数透传（2026-11-03）：后台配置的非标参数，provider 侧浅合并进请求体
             "extra_params": config.extra_params or None,
+            # 能力矩阵透传（2026-11-07）：size_values 白名单进 provider，
+            # _map_size 钳制映射结果（防网关对白名单外 size 静默回退默认值）
+            "capabilities": config.capabilities or None,
         }
         protocol = config.protocol
         kp_model_id = config.id
@@ -439,8 +442,58 @@ async def _release_executor(executor: NodeExecutor, success: bool) -> None:
         await keypool.release(model_id, entry)
 
 
+# Windows 保留设备名（大小写不敏感）——文件名命中会被系统吞掉或报错
+_WIN_RESERVED = {"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4",
+                 "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
+                 "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"}
+
+
+def _slugify(title: str, node_type: str, shot_index: Any = None) -> str:
+    """节点标题 → 文件名语义前缀（2026-11-04 产物语义化命名方案 §4.1）。
+
+    规则：去 Windows 非法字符（\\/:*?"<>|）与控制字符、emoji；分隔符归一为
+    连字符；长度截断 40 字符；shot 节点带编号时前缀补零（shot03_，成片排序与
+    文件名排序一致）；清洗后为空回退 node_type（保底可辨识）。
+    """
+    if shot_index is not None:
+        try:
+            si = int(shot_index)
+            prefix = f"shot{si:02d}_"
+        except (TypeError, ValueError):
+            prefix = ""
+    else:
+        prefix = ""
+    # 去 emoji 与各种符号（保留中日韩文字/字母/数字/空格/常用中文标点转空格）
+    cleaned = "".join(
+        ch for ch in str(title or "")
+        if not (0x1F000 <= ord(ch) <= 0x1FFFF)     # emoji 补充平面
+        and not (0x2600 <= ord(ch) <= 0x27BF)      # 杂项符号/装饰符号
+        and not (0xFE00 <= ord(ch) <= 0xFE0F)      # 变体选择符
+        and not (ord(ch) < 0x20)                   # 控制字符
+    )
+    # Windows 非法字符 → 连字符
+    for bad in '\\/:*?"<>|':
+        cleaned = cleaned.replace(bad, "-")
+    # 分隔符归一：中文标点/空白 → 连字符，再折叠连续连字符
+    cleaned = (cleaned
+               .replace("：", "-").replace("·", "-").replace("—", "-").replace("—", "-")
+               .replace("，", "-").replace("。", "-").replace("？", "-").replace("！", "-")
+               .replace("（", "-").replace("）", "-").replace("(", "-").replace(")", "-")
+               .replace(" ", "-"))
+    while "--" in cleaned:
+        cleaned = cleaned.replace("--", "-")
+    # NTFS 尾陷阱：文件名结尾的空格/点会被系统静默剥离（"a..png"→"a.png"），
+    # 与预期 url 引用不一致——方案 §10-1 明确列出的坑，尾剥后截断
+    cleaned = cleaned.strip("-").rstrip(" .")[:40].rstrip(" .")
+    if not cleaned or cleaned.split("-")[0].upper() in _WIN_RESERVED:
+        cleaned = node_type if not cleaned else f"{node_type}-{cleaned}"
+    return f"{prefix}{cleaned}"
+
+
 async def _download_asset(url: str, assets_dir: str, node_type: str,
-                         auth_headers: dict[str, str] | None = None) -> str | None:
+                         auth_headers: dict[str, str] | None = None,
+                         title: str = "", shot_index: Any = None,
+                         lf_marker: bool = False) -> str | None:
     """下载生成结果到 design/assets/ 目录，返回本地相对路径。
 
     auth_headers：401/403 重试凭据（2026-11-02 终态）。下载策略坚持标准
@@ -448,12 +501,23 @@ async def _download_asset(url: str, assets_dir: str, node_type: str,
     Authorization 头敏感，盲带反而 403）。仅当网关回 401/403 证明自己
     不标准时，才带 provider 声明的凭据重试一次（与 /videos 404→试
     /v1/videos 的既有防御同款模式：标准优先、按证据升级）。
+
+    title/shot_index（2026-11-04 产物语义化命名）：文件名携带节点标题语义
+    （{_slugify(title)}_{uuid8}.{ext}），用户在文件树/资源管理器可直接对上
+    画板节点；uuid 尾缀保证重生成多版本不覆盖，无去重逻辑必要。旧文件不做
+    迁移（读取链路按 url 引用，不解析文件名）。
+
+    lf_marker（尾帧图专用）：文件名在 uuid 前插 _lf_ 段（{语义}_lf_{uuid8}.png），
+    与前端 extractLastFrameFallback 的尾帧命名规范统一（方案 §4.1：尾帧规则
+    不变，_lf 后缀已可辨识）——尾帧链两个实现命名同构，用户手工辨认/清理
+    扫描规则不分裂。
     """
     try:
         ext = ".mp4" if node_type == "video" else ".png"
         if node_type == "audio":
             ext = ".mp3"
-        filename = f"{node_type}_{uuid.uuid4().hex[:8]}{ext}"
+        lf_seg = "_lf_" if lf_marker else ""
+        filename = f"{_slugify(title, node_type, shot_index)}{lf_seg}_{uuid.uuid4().hex[:8]}{ext}"
         local_path = Path(assets_dir) / filename
         local_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -466,13 +530,38 @@ async def _download_asset(url: str, assets_dir: str, node_type: str,
                             resp.status_code, url[:120])
                 resp = await client.get(url, headers=auth_headers)
             resp.raise_for_status()
-            local_path.write_bytes(resp.content)
+            # 产物完整性校验（2026-11-06 空图事故）：HTTP 200 但内容为空/HTML 错误页/
+            # PNG 缺 IEND 时不能当产物落盘——用户实测"传回来的是空的"（网关 /files
+            # 端点 200 + 空 body）。校验规则：①非空；②二进制媒体头（PNG 魔数/JPEG
+            # FFD8/MP4 ftyp/MP3 ID3|FFFB）；不匹配视为下载失败走 None 路径（上层
+            # 节点标 error，前端可见"下载失败"而非空白成功图）
+            content = resp.content
+            if not content or len(content) < 16:
+                raise ValueError(f"下载内容过短({len(content)}B)，疑似空产物")
+            head4 = content[:4]
+            is_png = head4 == b"\x89PNG"
+            is_jpg = content[:2] == b"\xff\xd8"
+            is_mp4 = b"ftyp" in content[:16]
+            is_mp3 = head4 in (b"ID3\x00",) or content[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")
+            is_webp = content[:4] == b"RIFF" and content[8:12] == b"WEBP"
+            if not any([is_png, is_jpg, is_mp4, is_mp3, is_webp]):
+                # HTML 错误页（<!doctype/）等：200 但非媒体
+                head_preview = content[:80].decode("utf-8", "replace").replace("\n", " ")
+                raise ValueError(f"下载内容非媒体格式（开头: {head_preview}）")
+            if is_png and not _png_complete_bytes(content):
+                raise ValueError("PNG 缺 IEND 结尾（截断）")
+            local_path.write_bytes(content)
         logger.info("[AssetDL] 下载成功: %s → %s (%d bytes)", url[:120], local_path, len(resp.content))
         return f"design/assets/{filename}"
     except Exception as e:
         logger.warning("[AssetDL] 下载失败: %s → %s (%s: %s)", url[:120], node_type,
                        type(e).__name__, str(e)[:200])
         return None
+
+
+def _png_complete_bytes(content: bytes) -> bool:
+    """PNG 完整性校验（字节版，_download_asset 内联用）：以 IEND 块结尾。"""
+    return len(content) >= 12 and content[-8:-4] == b"IEND"
 
 
 def _png_complete(p: Path) -> bool:
@@ -684,17 +773,40 @@ async def _execute_node_core(
         assert final is not None  # 循环至少执行一次
 
         if final.status == "success":
+            # 产物下载前置（2026-11-06 空图事故）：媒体节点必须先把产物拉到本地——
+            # 下载失败（网关 /files 404、空产物校验不过等）时不再进 success 分支
+            # （旧逻辑下载失败仍 node_success + local_path=None → 节点显示空白图），
+            # 直接按执行失败处理，前端可见真实原因
+            output_url = final.output_url
+            output_urls = list(final.output_urls) if final.output_urls else (
+                [output_url] if output_url else []
+            )
+            local_paths: list[str | None] = []
+            if node_type in ("image", "video", "audio"):
+                auth_headers = getattr(final, "download_headers", None) or {}
+                dl_title = str(node_data.get("title") or "")
+                dl_shot_idx = node_data.get("shotIndex")
+                for u in output_urls:
+                    local_paths.append(await _download_asset(
+                        u, assets_dir, node_type, auth_headers,
+                        title=dl_title, shot_index=dl_shot_idx) if u else None)
+                if output_urls and all(p is None for p in local_paths):
+                    node_outputs[node_id] = {
+                        "node_type": node_type,
+                        "error": (
+                            f"产物下载失败：网关生成成功但无法取回文件"
+                            f"（{len(output_urls)} 个产物全部下载失败，详见服务端日志 [AssetDL]）"
+                        ),
+                    }
+                    await emit({"type": "node_error", "node_id": node_id,
+                                "error": node_outputs[node_id]["error"]})
+                    return node_outputs[node_id]
             output_url = final.output_url
             # P0-2：多变体输出（image 节点，对标 Midjourney 网格）；其他节点退化为 [output_url]
             output_urls = list(final.output_urls) if final.output_urls else (
                 [output_url] if output_url else []
             )
 
-            local_paths: list[str | None] = []
-            if node_type in ("image", "video", "audio"):
-                auth_headers = getattr(final, "download_headers", None) or {}
-                for u in output_urls:
-                    local_paths.append(await _download_asset(u, assets_dir, node_type, auth_headers) if u else None)
             local_path = local_paths[0] if local_paths else None
 
             # 尾帧图落盘（PRD-长视频拼接链路 §6.2.3）：视频节点网关返回 last_frame_url 时
@@ -717,7 +829,10 @@ async def _execute_node_core(
                 for lf_attempt in range(3):
                     last_frame_local = await _download_asset(
                         last_frame_url, assets_dir, "image",
-                        getattr(final, "download_headers", None) or {})
+                        getattr(final, "download_headers", None) or {},
+                        title=str(node_data.get("title") or ""),
+                        shot_index=node_data.get("shotIndex"),
+                        lf_marker=True)
                     if last_frame_local and _png_complete(
                             Path(assets_dir).parent.parent / last_frame_local):
                         break

@@ -77,6 +77,13 @@ def init_database() -> None:
     # 创建所有表（仅创建不存在的表，不会修改已有表结构）
     Base.metadata.create_all(bind=engine)
 
+    # 内置系统模板清理（2026-11-05 用户决策，一次性迁移）：删除 is_system=True
+    # 的存量行。放在 create_all 后（首次部署 templates 表刚建好时 DELETE 空跑无害）
+    _run_one_time_migration(
+        "purge_system_templates",
+        "DELETE FROM templates WHERE is_system = 1",
+    )
+
     # 手动迁移：为已有表添加新增列（create_all 不会 ALTER 已有表）
     _migrate_add_columns()
 
@@ -264,20 +271,26 @@ def _migrate_add_columns() -> None:
                 )
             ).scalar()
             if orphan_msgs and orphan_msgs > 0:
-                conn.execute(text(
-                    "UPDATE messages m SET parent_id = ("
-                    "  SELECT prev_id FROM ("
-                    "    SELECT id AS this_id, ("
-                    "      SELECT MAX(p.id) FROM messages p "
-                    "      WHERE p.conversation_id = m2.conversation_id AND p.id < m2.id"
-                    "    ) AS prev_id"
-                    "    FROM messages m2"
-                    "  ) t WHERE t.this_id = m.id"
-                    ") WHERE m.parent_id IS NULL AND m.id NOT IN ("
-                    "  SELECT MIN(id) FROM messages GROUP BY conversation_id"
-                    ")"
-                ))
-                print(f"[migrate] P1-4 存量消息串联 parent_id（{orphan_msgs} 条候选根/未串联）")
+                # 2026-11-06 修复 MySQL 1093：UPDATE 目标表不能出现在子查询 FROM 中
+                # （SQLite 允许该写法，生产 MySQL 报 1093 每次启动失败）。改两步法：
+                # ①查出 (id, prev_id) 对到内存；②参数化逐行 UPDATE——消息表量级
+                # （万级以内）内存安全，且天然绕开目标表自引用限制
+                pairs = conn.execute(text(
+                    "SELECT m.id AS this_id, ("
+                    "  SELECT MAX(p.id) FROM messages p "
+                    "  WHERE p.conversation_id = m.conversation_id AND p.id < m.id"
+                    ") AS prev_id "
+                    "FROM messages m "
+                    "WHERE m.parent_id IS NULL "
+                    "AND m.id NOT IN (SELECT MIN(id) FROM messages GROUP BY conversation_id)"
+                )).fetchall()
+                for this_id, prev_id in pairs:
+                    if prev_id is not None:
+                        conn.execute(
+                            text("UPDATE messages SET parent_id = :p WHERE id = :i"),
+                            {"p": prev_id, "i": this_id},
+                        )
+                print(f"[migrate] P1-4 存量消息串联 parent_id（{len(pairs)} 条候选根/未串联）")
         except Exception as e:
             print(f"[migrate] P1-4 回填 messages.parent_id 失败: {e}")
 
@@ -698,301 +711,20 @@ def _create_default_operation_settings(db: Session) -> None:
 
 # 系统预置模板定义（按 name 幂等 upsert，已存在则跳过避免重启重复插入）
 # 字段对齐 Template 模型：name/description/mode/category/icon/prompt/initial_tools/is_system
-_SYSTEM_TEMPLATES = [
-    # 1. 周报生成（Work - 文档）
-    {
-        "name": "周报生成",
-        "description": "根据本周工作内容生成结构化周报，Markdown 格式可直接粘贴飞书/钉钉",
-        "mode": "work",
-        "category": "文档",
-        "icon": "FileText",
-        "prompt": "请根据本周的工作内容生成一份结构化周报，包含：本周完成事项、关键数据指标、遇到的问题、下周计划。输出为 Markdown 格式，适合直接粘贴到飞书/钉钉。",
-        "initial_tools": ["parse_document", "generate_chart"],
-        "sort_order": 70,
-    },
-    # 2. 数据清洗（Work - 数据）
-    {
-        "name": "数据清洗",
-        "description": "处理缺失值、去重、统一格式、识别异常值，输出清洗报告与清洗后数据",
-        "mode": "work",
-        "category": "数据",
-        "icon": "Table",
-        "prompt": "请帮我清洗这份数据：处理缺失值、去除重复行、统一格式、识别异常值。清洗完成后输出清洗报告（含处理前后对比）和清洗后的数据。",
-        "initial_tools": ["parse_document", "generate_chart"],
-        "sort_order": 60,
-    },
-    # 3. 网页摘要（Work - 调研）
-    {
-        "name": "网页摘要",
-        "description": "提取网页核心观点、关键数据与信息来源，输出结构化摘要",
-        "mode": "work",
-        "category": "调研",
-        "icon": "Globe",
-        "prompt": "请提取这个网页的核心内容：总结主要观点（3-5 条）、提取关键数据、列出信息来源。输出结构化摘要，便于快速浏览。",
-        "initial_tools": ["browser_navigate"],
-        "sort_order": 50,
-    },
-    # 4. PPT 大纲（Work - 演示）
-    {
-        "name": "PPT 大纲",
-        "description": "根据主题生成 8-12 张幻灯片大纲，含标题与要点，首尾分别为封面与总结",
-        "mode": "work",
-        "category": "演示",
-        "icon": "Presentation",
-        "prompt": "请根据以下主题生成一份 PPT 大纲：包含 8-12 张幻灯片，每张有标题和要点。第一张是封面，最后一张是总结。主题：",
-        "initial_tools": [],
-        "sort_order": 40,
-    },
-    # 5. 代码审查（Code - 质量）
-    {
-        "name": "代码审查",
-        "description": "从可读性/性能/安全/最佳实践四维度审查代码，标注严重程度并给修改示例",
-        "mode": "code",
-        "category": "质量",
-        "icon": "Code2",
-        "prompt": "请审查以下代码，从可读性、性能、安全、最佳实践四个维度给出改进建议。每条建议标注严重程度（高/中/低）和具体修改示例。",
-        "initial_tools": ["read_file", "run_command"],
-        "sort_order": 70,
-    },
-    # 6. 单元测试生成（Code - 测试）
-    {
-        "name": "单元测试生成",
-        "description": "按语言自动选择 jest/pytest，覆盖正常路径/边界/异常，输出可直接运行的测试",
-        "mode": "code",
-        "category": "测试",
-        "icon": "FlaskConical",
-        "prompt": "请为以下代码生成单元测试：覆盖正常路径、边界条件、异常情况。使用 jest/pytest（按语言自动选择），输出可直接运行的测试文件。",
-        "initial_tools": ["read_file", "write_file", "run_command"],
-        "sort_order": 60,
-    },
-    # 7. Git 提交信息（Code - 协作）
-    {
-        "name": "Git 提交信息",
-        "description": "根据当前 Git diff 生成 Conventional Commits 规范的提交信息",
-        "mode": "code",
-        "category": "协作",
-        "icon": "GitBranch",
-        "prompt": "请根据当前 Git diff 生成提交信息：遵循 Conventional Commits 规范（feat/fix/docs/refactor 等），首行不超过 50 字符，正文说明 what 和 why。",
-        "initial_tools": ["run_command"],
-        "sort_order": 50,
-    },
-]
+# 内置系统模板已于 2026-11-05 按用户决策整体移除（prompt 类 7 个 + 内容类 9 个
+# + 知小黄蓝本模板 3 个）。理由：内置模板是早期的引导性预设（周报/数据清洗/
+# 三格漫画/短剧五镜头/产品展示图等），随模板功能成熟已成为噪声——用户自建模板
+# 才是模板库的正确形态，系统不应预置带倾向性的默认内容。
+# 移除方式：种子不再插入 + 一次性迁移清理存量库中已插入的系统模板（见
+# _purge_system_templates）。用户自建模板（user_id 非空）与 admin 改过的内容不受影响。
+_SYSTEM_TEMPLATES: list[dict] = []
 
 
 # ============================================================
 # 模板库 v2：内容模板种子（work_doc / code_repo / design_graph）
 # payload 结构详见 app/schemas/template.py 模块 docstring
 # ============================================================
-_CONTENT_TEMPLATES = [
-    # ---------- work_doc：文档内容模板（md 内联，做同款=落盘+AI 填充） ----------
-    {
-        "name": "周报模板",
-        "description": "一键生成带结构的周报文档，AI 根据你的工作内容补全各章节",
-        "mode": "work",
-        "category": "文档",
-        "icon": "📋",
-        "kind": "work_doc",
-        "payload": {
-            "file_name": "周报-{week}.md",
-            "file_type": "md",
-            "content": (
-                "# 周报：{name}（{week}）\n\n"
-                "## 一、本周完成\n\n- （待填充）\n\n"
-                "## 二、关键数据\n\n| 指标 | 数值 | 环比 |\n| --- | --- | --- |\n| - | - | - |\n\n"
-                "## 三、问题与风险\n\n- （待填充）\n\n"
-                "## 四、下周计划\n\n- （待填充）\n"
-            ),
-            "variables": [
-                {"key": "name", "label": "姓名", "type": "text", "required": True, "placeholder": "张三"},
-                {"key": "week", "label": "周次", "type": "text", "required": True, "placeholder": "第37周"},
-            ],
-            "fill_prompt": (
-                "请打开文件 {file_path}，把这份周报模板补全为正式周报："
-                "作者={name}，周次={week}。"
-                "结合我在对话中提供的工作内容，填写「本周完成 / 关键数据 / 问题与风险 / 下周计划」四个章节，"
-                "关键数据用表格呈现，保持原有 Markdown 结构，不要删除章节标题。"
-            ),
-        },
-        "sort_order": 80,
-    },
-    {
-        "name": "个人简历模板",
-        "description": "生成结构化个人简历，AI 根据你提供的信息润色各模块",
-        "mode": "work",
-        "category": "文档",
-        "icon": "📄",
-        "kind": "work_doc",
-        "payload": {
-            "file_name": "简历-{name}.md",
-            "file_type": "md",
-            "content": (
-                "# {name}\n\n**求职意向**：{intent} ｜ **电话**：（待填） ｜ **邮箱**：（待填）\n\n"
-                "## 个人简介\n\n（待填充：3-5 句概括核心竞争力）\n\n"
-                "## 工作经历\n\n### XX 公司 · 岗位（20XX.XX - 20XX.XX）\n- 负责（待填充）\n- 成果（待填充，尽量量化）\n\n"
-                "## 项目经历\n\n### 项目名（20XX.XX - 20XX.XX）\n- 背景：（待填充）\n- 我的职责：（待填充）\n- 成果：（待填充）\n\n"
-                "## 教育背景\n\n- XX 大学 · 专业 · 学历（20XX - 20XX）\n\n"
-                "## 技能清单\n\n- （待填充）\n"
-            ),
-            "variables": [
-                {"key": "name", "label": "姓名", "type": "text", "required": True, "placeholder": "张三"},
-                {"key": "intent", "label": "求职意向", "type": "text", "required": True, "placeholder": "前端工程师"},
-            ],
-            "fill_prompt": (
-                "请打开文件 {file_path}，把这份简历模板补全：姓名={name}，求职意向={intent}。"
-                "结合我在对话中提供的经历，润色「个人简介 / 工作经历 / 项目经历 / 技能清单」，"
-                "成果尽量量化（百分比/数字），保持 Markdown 结构。"
-            ),
-        },
-        "sort_order": 75,
-    },
-    {
-        "name": "会议纪要模板",
-        "description": "结构化会议纪要：议题、结论、待办三段式，AI 补全讨论内容",
-        "mode": "work",
-        "category": "文档",
-        "icon": "📝",
-        "kind": "work_doc",
-        "payload": {
-            "file_name": "会议纪要-{topic}.md",
-            "file_type": "md",
-            "content": (
-                "# 会议纪要：{topic}\n\n"
-                "**时间**：（待填） ｜ **地点**：（待填） ｜ **参会人**：（待填）\n\n"
-                "## 一、议题\n\n1. （待填充）\n\n"
-                "## 二、讨论与结论\n\n| 议题 | 结论 | 决策人 |\n| --- | --- | --- |\n| - | - | - |\n\n"
-                "## 三、待办事项\n\n| 事项 | 负责人 | 截止时间 |\n| --- | --- | --- |\n| - | - | - |\n"
-            ),
-            "variables": [
-                {"key": "topic", "label": "会议主题", "type": "text", "required": True, "placeholder": "Q4 产品规划评审"},
-            ],
-            "fill_prompt": (
-                "请打开文件 {file_path}，补全这份会议纪要：会议主题={topic}。"
-                "根据我在对话中提供的会议记录，整理「议题 / 讨论与结论 / 待办事项」，"
-                "待办事项必须包含负责人和截止时间，保持 Markdown 表格结构。"
-            ),
-        },
-        "sort_order": 70,
-    },
-    # ---------- code_repo：开源项目模板（git 白名单，做同款=clone+引导运行） ----------
-    {
-        "name": "Ant Design",
-        "description": "蚂蚁企业级 React 组件库，含完整组件文档站与示例",
-        "mode": "code",
-        "category": "组件库",
-        "icon": "🅰️",
-        "kind": "code_repo",
-        "payload": {
-            "git_url": "https://github.com/ant-design/ant-design",
-            "default_branch": "master",
-            "install_command": "npm install",
-            "run_command": "npm start",
-            "verified": True,
-        },
-        "sort_order": 80,
-    },
-    {
-        "name": "Arco Design Vue",
-        "description": "字节跳动企业级 Vue3 组件库，中后台首选脚手架",
-        "mode": "code",
-        "category": "组件库",
-        "icon": "🅰️",
-        "kind": "code_repo",
-        "payload": {
-            "git_url": "https://github.com/arco-design/arco-design-vue",
-            "default_branch": "main",
-            "install_command": "pnpm install",
-            "run_command": "pnpm dev",
-            "verified": True,
-        },
-        "sort_order": 75,
-    },
-    {
-        "name": "Element Plus",
-        "description": "饿了么 Vue3 组件库，文档站源码可直接二开",
-        "mode": "code",
-        "category": "组件库",
-        "icon": "🧩",
-        "kind": "code_repo",
-        "payload": {
-            "git_url": "https://github.com/element-plus/element-plus",
-            "default_branch": "dev",
-            "install_command": "pnpm install",
-            "run_command": "pnpm dev",
-            "verified": True,
-        },
-        "sort_order": 70,
-    },
-    # ---------- design_graph：画板工作流模板（做同款=一键铺画板） ----------
-    {
-        "name": "三格漫画",
-        "description": "生成三格连续漫画：角色设计 → 场景1 → 场景2，保持角色一致性",
-        "mode": "design",
-        "category": "漫画",
-        "icon": "🎨",
-        "kind": "design_graph",
-        "payload": {
-            "graph": {
-                "nodes": [
-                    {"id": "n1", "type": "image", "data": {"title": "角色定妆", "prompt": "一个穿红衣的少女，正面半身像，动漫风格", "aspectRatio": "1:1"}},
-                    {"id": "n2", "type": "image", "data": {"title": "场景1：街道", "prompt": "红衣少女走在雨后街道，全身，动漫风格", "aspectRatio": "16:9"}},
-                    {"id": "n3", "type": "image", "data": {"title": "场景2：咖啡店", "prompt": "红衣少女坐在咖啡店窗边，半身，动漫风格", "aspectRatio": "16:9"}},
-                ],
-                "edges": [
-                    {"source": "n1", "target": "n2", "edgeType": "character", "weight": 100},
-                    {"source": "n1", "target": "n3", "edgeType": "character", "weight": 100},
-                ],
-            },
-        },
-        "sort_order": 80,
-    },
-    {
-        "name": "短剧五镜头",
-        "description": "短剧分镜：开场 → 角色登场 → 冲突 → 高潮 → 结尾，图片+视频混合",
-        "mode": "design",
-        "category": "短剧",
-        "icon": "🎬",
-        "kind": "design_graph",
-        "payload": {
-            "graph": {
-                "nodes": [
-                    {"id": "n1", "type": "image", "data": {"title": "开场空镜", "prompt": "城市黄昏天际线，电影质感", "aspectRatio": "16:9"}},
-                    {"id": "n2", "type": "image", "data": {"title": "主角登场", "prompt": "年轻男性，穿黑色风衣，站在天台，电影质感", "aspectRatio": "9:16"}},
-                    {"id": "n3", "type": "video", "data": {"title": "冲突镜头", "prompt": "两人在雨中对峙，慢动作，电影质感", "aspectRatio": "16:9", "duration": "5"}},
-                    {"id": "n4", "type": "video", "data": {"title": "高潮镜头", "prompt": "主角奔跑穿过街道，手持镜头感", "aspectRatio": "16:9", "duration": "5"}},
-                    {"id": "n5", "type": "image", "data": {"title": "结尾", "prompt": "主角背影消失在人群中，暖色调", "aspectRatio": "16:9"}},
-                ],
-                "edges": [
-                    {"source": "n2", "target": "n3", "edgeType": "character", "weight": 100},
-                    {"source": "n3", "target": "n4", "edgeType": "context", "weight": 100},
-                    {"source": "n4", "target": "n5", "edgeType": "context", "weight": 100},
-                ],
-            },
-        },
-        "sort_order": 75,
-    },
-    {
-        "name": "产品展示图",
-        "description": "电商产品展示：白底主图 → 场景图 → 细节图",
-        "mode": "design",
-        "category": "电商",
-        "icon": "🛍️",
-        "kind": "design_graph",
-        "payload": {
-            "graph": {
-                "nodes": [
-                    {"id": "n1", "type": "image", "data": {"title": "白底主图", "prompt": "产品白底图，居中，高清", "aspectRatio": "1:1", "resolution": "2K"}},
-                    {"id": "n2", "type": "image", "data": {"title": "场景图", "prompt": "产品放在北欧风桌面上，自然光", "aspectRatio": "4:3"}},
-                    {"id": "n3", "type": "image", "data": {"title": "细节图", "prompt": "产品材质特写，微距", "aspectRatio": "1:1"}},
-                ],
-                "edges": [
-                    {"source": "n1", "target": "n2", "edgeType": "reference", "weight": 100},
-                    {"source": "n1", "target": "n3", "edgeType": "reference", "weight": 100},
-                ],
-            },
-        },
-        "sort_order": 70,
-    },
-]
+_CONTENT_TEMPLATES: list[dict] = []
 
 
 def _seed_templates(db: Session) -> None:
@@ -1093,33 +825,9 @@ _T_CANVAS = [
     "canvas_auto_layout", "canvas_script_to_storyboard",
 ]
 
-# 知小黄携带的 3 个默认模板（M1 模板标签；正文沉淀自 L3 导演式结构最佳实践）
-_XIAOHUANG_TEMPLATES = [
-    {
-        "slug": "tpl-dingzhuang",
-        "name": "定妆模版",
-        "description": "角色/场景/道具定妆图标准骨架",
-        "category": "定妆",
-        "usage_hint": "生成角色/场景/道具定妆图 image 节点的 prompt 时，以本模板为骨架：把该资产的具体特征填入【特征描述】，风格链前缀逐字保留不得改写，aspectRatio 用 1:1（角色/道具）或 16:9（场景）",
-        "prompt": "（风格链前缀——逐字复用，如\"3D国漫风格，虚幻引擎渲染，\"）\n【特征描述】（该资产本身的特征：外貌/服装/材质/环境要素，正面半身或全景）\n高清细节，主体清晰完整，无文字水印。",
-    },
-    {
-        "slug": "tpl-daoju",
-        "name": "道具定妆模版",
-        "description": "道具特写定妆标准骨架",
-        "category": "定妆",
-        "usage_hint": "生成道具定妆图 image 节点的 prompt 时使用：填入道具名称与外观细节，风格链前缀逐字保留，aspectRatio 用 1:1，特写视角",
-        "prompt": "（风格链前缀——逐字复用，如\"3D国漫风格，虚幻引擎渲染，\"）\n【道具特写】（道具名称 + 外观细节：形状/材质/发光/纹理/尺度参照）\n居中特写构图，纯色或场景虚化背景，细节清晰，无文字水印。",
-    },
-    {
-        "slug": "tpl-shipin",
-        "name": "视频模版",
-        "description": "导演式六段结构骨架（一个 video 节点 = 一个视频段 = 一次生成，时长按模型能力；段内【子镜NN】是子镜切换，非独立节点）",
-        "category": "视频",
-        "usage_hint": "编写 video 节点 prompt 时，以本模板六段结构为骨架逐段填写：先定节点 duration（总时长≤模型上限用 1 段），各子镜时长相加必须=duration；台词从剧本逐字搬入声音与台词字段，正文用 @图片N 引用参考图",
-        "prompt": "【资产图】（@图片N 是谁/是什么，按 场景→角色→群像/道具 排列）\n【全局画面风格】（渲染风格+光照策略+皮肤材质规则+音轨规则：讲中文，口型同步，无字幕无BGM，必要音效，原文仅发声一次+一致性禁令与负面清单）\n【环境与氛围】（本段剧情一句话摘要+照明沿用+情绪走向）\n【角色站位关系及物理障碍物描述】（每人固定位置、摄影机位与轴线、障碍物方位、移动路径）\n【出场人物】（每人一行：角色名：入场时机｜首次使用子镜NN｜外观锚定｜本段任务）\n【子镜01】0.0-N.N秒（时长N.N秒）｜景别，主体 + 运镜；（运镜动机/结束落点/构图/画面进程/表演与互动/声音与台词。段内可写多个【子镜NN】子镜——机位/景别/快切蒙太奇全部写段内子镜，仅跨大场景（实景转场/跨天跨地）或超单段时长上限才新建 video 节点；时间轴精确到0.1秒，各子镜时间连续无缝，**所有子镜时长相加之和=节点 duration**）\n总时长：N.N秒（=节点 duration，按所配模型能力设置）",
-    },
-]
+# 知小黄蓝本模板（2026-11-05 用户决策移除）：定妆/道具/六段视频三个内置模板
+# 与"模板结构交还用户自定义"的方向矛盾（六段结构已随 L3 重构下线），不再预置。
+_XIAOHUANG_TEMPLATES: list[dict] = []
 
 _AGENT_BLUEPRINT_SEEDS = [
     {

@@ -129,10 +129,22 @@ async def asset_proxy(p: str, s: str, request: Request, user: User = Depends(get
         async with httpx.AsyncClient(timeout=httpx.Timeout(60, read=300)) as client:
             async with client.stream("GET", target, headers=fwd_headers) as upstream:
                 if upstream.status_code >= 400:
-                    yield f"__PROXY_HTTP_{upstream.status_code}__".encode()
+                    # 2026-11-06 修复：上游 4xx 时旧实现回 200+错误文本——
+                    # 访问日志显示 200 造成"下载成功"假象（实为 404 空产物），
+                    # 且错误文本被当图片字节写盘。改为透传真实状态码与 JSON 错误体
+                    body = (await upstream.aread())[:300]
+                    yield body
                     return
                 async for chunk in upstream.aiter_bytes(64 * 1024):
                     yield chunk
+
+    # 预取状态码决定响应码（不再无条件 200）
+    async with httpx.AsyncClient(timeout=httpx.Timeout(60, read=300)) as client:
+        async with client.stream("GET", target, headers=fwd_headers) as upstream:
+            status = upstream.status_code
+    if status >= 400:
+        return JSONResponse({"code": status, "message": "网关产物拉取失败（文件可能已被清理）"},
+                            status_code=status)
 
     return StreamingResponse(stream(), media_type="application/octet-stream")
 
