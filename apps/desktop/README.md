@@ -116,6 +116,4 @@ VITE_API_BASE_URL=https://your-server.com
 
 ## 后端
 
-AI 对话、用户认证、积分系统由配套后端服务提供（独立仓库），通过 JWT 鉴权。前端通过 `VITE_API_BASE_URL` 指向后端地址。
-
-隔离测试12345
+AI 对话、用户认证、积分系统由配套后端服务提供（本仓库 `apps/server`），通过 JWT 鉴权。前端通过 `VITE_API_BASE_URL` 指向后端地址。

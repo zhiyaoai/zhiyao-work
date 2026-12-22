@@ -19,7 +19,8 @@
 pip install -r requirements.txt
 
 # 2. 配置环境变量
-# .env 模板见文件内注释；必填项：DB_*、JWT_*、ADMIN_*、CORS_ORIGINS、SERVER_URL、APP_*、DEFAULT_LLM_*
+cp .env.example .env
+# 编辑 .env，必填项：DB_*、JWT_SECRET_KEY、ADMIN_PASSWORD、MCP_ENCRYPTION_KEY、DEFAULT_LLM_API_KEY
 
 # 3. 启动服务（自动建表 + 手写迁移补列 + 种子数据 + 管理员创建）
 python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
