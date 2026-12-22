@@ -3,7 +3,7 @@ import { useBoardStore } from '@/store/useBoardStore'
 import { useAppStore } from '@/store/useAppStore'
 import { FilePlus, FolderPlus, RefreshCw } from 'lucide-react'
 import { ProjectTree } from './ProjectTree'
-import { TasksView, ContextView, SessionsView } from './SideViews'
+import { TasksView, ContextView, SessionsView, WorkflowQueueView } from './SideViews'
 import { GlobalSearchPanel } from '@/components/EditorArea/GlobalSearchPanel'
 import { HistoryPanel } from './HistoryPanel'
 
@@ -128,6 +128,11 @@ export function BoardSidebar() {
             <div className="flex min-h-0 flex-1 flex-col">
               <div className="min-h-0 flex-1 overflow-y-auto thin-scrollbar">
                 <TasksView />
+                {/* 工作流执行队列（2026-11-06）：画板生成也是"正在跑的任务"，
+                    插在 AI 任务与运行会话之间；无执行历史时组件自折叠返回 null */}
+                <div className="mt-1.5">
+                  <WorkflowQueueView />
+                </div>
               </div>
               {/* 运行会话区（P5 反馈#6：从目录视图移到任务视图下方——
                   会话本质是"正在跑的任务"，与任务列表同位更符合语义 */}

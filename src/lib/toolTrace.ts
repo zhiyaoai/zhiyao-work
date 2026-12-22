@@ -158,7 +158,7 @@ export interface ToolTrace {
   /** 链路节点：决策点事实（读盘来源/校验结果/请求体摘要/响应状态） */
   step(label: string, data?: unknown): void
   /** 收尾：按 success 染色（绿/红），失败分组强制展开 */
-  done(success: boolean, message: string): void
+  done(success: boolean, message: string, result?: string): void
 }
 
 /** 工具调用入口：开一个可折叠分组；返回贯穿本次调用的 trace 句柄 */
@@ -206,7 +206,7 @@ export function toolTraceBegin(tool: string, args: Record<string, unknown>, stre
         data: { tool, seq, label, data },
       })
     },
-    done(success: boolean, message: string) {
+    done(success: boolean, message: string, result?: string) {
       if (closed) return
       closed = true
       if (enabled) {
@@ -217,13 +217,23 @@ export function toolTraceBegin(tool: string, args: Record<string, unknown>, stre
         }
         console.groupEnd()
       }
+      // P0 修复（2026-11-11）：tool_end 此前只记 {tool, seq, success, message}——
+      // "成功但空结果"故障排查时日志里完全看不到返回了什么。现在增记结果元数据：
+      // 字节数 + 前 200 字符摘要（含首尾换行/空白规整），诊断 MCP 空结果类故障的关键证据
+      let resultMeta: { chars: number; preview: string } | undefined
+      if (typeof result === 'string') {
+        resultMeta = {
+          chars: result.length,
+          preview: result.replace(/\s+/g, ' ').slice(0, 200),
+        }
+      }
       enqueue({
         event_id: genId(),
         correlation_id: correlationId,
         timestamp: new Date().toISOString(),
         level: success ? 'info' : 'warn',
         type: 'tool_end',
-        data: { tool, seq, success, message },  // message 全文不截断——对齐 P0-4 要求
+        data: { tool, seq, success, message, ...(resultMeta ? { result: resultMeta } : {}) },
       })
       // done 时强制 flush（工具调用收尾，下一调用前提交干净）
       flushPending()

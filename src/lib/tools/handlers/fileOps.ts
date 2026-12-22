@@ -540,6 +540,33 @@ export async function fileOpsHandler(ctx: ToolCtx): Promise<ToolResult> {
         if (signal?.aborted) {
           return failResult({ tool, target: path, category: 'rejected', err_code: null, message: '文件删除已被用户中止', summary })
         }
+        // .zyflow 防线（2026-11-04 自检 Bug2）：删除 .zyflow = 删除整个工作流组
+        //（板上节点+连线一并移除）。手动删除有确认弹窗，AI 删除必须同标准——
+        // 首次拦截（列明将连带删除的节点数），用户同意后带 confirm: true 重发。
+        // 与 A4（canvas_delete_node 含产物防线）同构
+        if (path.toLowerCase().endsWith('.zyflow') && args.confirm !== true) {
+          let wfCount = 0
+          let hasOutput = false
+          try {
+            const { useBoardStore } = await import('@/store/useBoardStore')
+            const st = useBoardStore.getState()
+            wfCount = st.nodes.filter(
+              (n) => n.type === 'wf' && (n.data as { srcFlow?: string }).srcFlow === path,
+            ).length
+            hasOutput = st.nodes.some((n) => {
+              if (n.type !== 'wf' || (n.data as { srcFlow?: string }).srcFlow !== path) return false
+              const d = n.data as Record<string, unknown>
+              return d?.status === 'success' || (Array.isArray(d?.videoHistory) && (d.videoHistory as unknown[]).length > 0) || (Array.isArray(d?.imageOutputs) && (d.imageOutputs as unknown[]).length > 0)
+            })
+          } catch { /* 画板不可用（纯浏览器模式）——文件删除无连带影响，放行 */ }
+          if (wfCount > 0) {
+            return failResult({
+              tool, target: path, category: 'conflict', err_code: 'E_DELETE_CONFIRM',
+              message: `「${path}」是工作流组文件，删除将连带移除画板上该组的 ${wfCount} 个节点及连线${hasOutput ? '（含已有生成产物的节点）' : ''}。**必须先向用户确认**（自然语言转述），用户同意后带 confirm: true 重发本调用；用户不同意则不要删。板上无该组节点时无需确认`,
+              summary,
+            })
+          }
+        }
         await app.deleteFile(path, streamMode)
         // 画板联动：被删文件若在画板开着节点（含归档），一并移除——
         // 否则画板上留下指向不存在文件的节点（ProjectTree 手动删除同款 removeNodesByPath；

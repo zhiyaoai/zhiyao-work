@@ -137,8 +137,8 @@ export async function terminalHandler(ctx: ToolCtx): Promise<ToolResult> {
           tool, target: sid, category: 'not_found', err_code: 'E_NO_SESSION',
           message: `终端会话 ${sid} 不存在。用 terminal_run 创建会话，或不传 session_id 读取最近的会话。`, summary,
         })
-        // 去除 ANSI 转义序列，取尾部 N 行
-        const plain = replay.scrollback.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').replace(/\x1b\][^\x07]*\x07/g, '')
+        // 去除 ANSI 转义序列，取尾部 N 行（CSI 参数含 ?——\x1b[?25h 等私有模式序列，同 stripAnsiCodes P3 修复）
+        const plain = replay.scrollback.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '').replace(/\x1b\][^\x07]*\x07/g, '')
         const allLines = plain.split('\n')
         const tail = allLines.slice(-tailLines).join('\n')
         // P1 修复（2026-10，复盘-7）：进程存活状态此前只在 message 文字里，

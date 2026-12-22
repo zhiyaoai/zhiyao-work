@@ -12,12 +12,15 @@ import {
 import type { ProjectHandle } from '@/lib/fs'
 import { findGridSlot, GRID_CELL_W, GRID_CELL_H } from '@/lib/boardGrid'
 import { useAppStore } from '@/store/useAppStore'
+import { useDialogStore } from '@/store/useDialogStore'
 import { useCommandOutputStore } from '@/store/useCommandOutputStore'
 import { createDefaultCanvasNodeData, type CanvasNodeType, type CanvasEdgeType } from '@/lib/canvas/types'
 import { buildRefLines, applyRefLines, isMediaNode, numberedTitle } from '@/lib/canvas/refLines'
 import { layoutExistingNodes } from '@/lib/canvas/layout'
-import { EDGE_TYPE, CANVAS_SOURCE_HANDLES } from '@/components/canvas/workflow/CanvasEdge'
+import { EDGE_TYPE, CANVAS_SOURCE_HANDLES, handleColorOf } from '@/components/canvas/workflow/CanvasEdge'
+import type { CanvasConnectResult } from '@/lib/canvasBridge'
 import { canvasToast } from '@/components/canvas/toast'
+import { computeFlowGroups, groupSrcFlowVote, freshBaseFor, collectZyflowPaths, type FlowGroup } from '@/lib/canvas/flowGrouping'
 
 /**
  * 统一画板工作台（P1a 骨架 + P1b 持久化）
@@ -443,11 +446,18 @@ function absolutizeFlowMedia(m: unknown, rootPath: string): unknown {
   }
 }
 
+/** connectNodes 结构化结果（A1，2026-11-04）：与 canvasBridge.CanvasConnectResult
+ *  同一类型（store 是生产者、bridge 是转发者，单一类型源防漂移）。
+ *  - ok=true（含去重幂等命中）→ 建边成功
+ *  - reason 细分失败根因，AI 工具层据此映射 err_code（E_CONNECT_NOT_WF /
+ *    E_CONNECT_SHOT_TARGET / E_CONNECT_SHOT_SOURCE）
+ *  - reason='dup' 表示命中既有边（幂等成功，非错误） */
+export type ConnectResult = CanvasConnectResult
+
 /** 持久化边 → React Flow 边（重建 type/markerEnd 等渲染态） */
 function reviveEdge(e: BoardEdgeData): Edge {
   const edgeType = e.edgeType ?? 'context'
-  const color =
-    CANVAS_SOURCE_HANDLES.find((h) => h.id === edgeType)?.color ?? CANVAS_SOURCE_HANDLES[0].color
+  const color = handleColorOf(edgeType) /* context 走 handleColorOf 显式回退，不依赖手柄数组下标 */
   return {
     id: e.id,
     source: e.source,
@@ -479,9 +489,23 @@ function parseBoardFile(raw: string): BoardFileData | null {
     // (source,target,edgeType,sourceHandle,targetHandle) 五元组去重，此处原为三元组：
     // handle 不同的同类边（如 image 节点多语义手柄出线）可多条落盘，hydrate 时却被
     // 静默去重丢失。改为与 connectNodes 一致（落盘边含 sourceHandle/targetHandle 字段，纳入键中）
+    //
+    // 2026-11-04 手柄删 context 归一（hydrate 路径）：旧 .zyflow/.zyboard 里
+    // image/video 源的 context 边（sourceHandle='context' 指向已删除的手柄）
+    // 读取时归一为 reference——与 connectNodes 运行时同规则，防旧档边悬空不渲染
+    const nodeTypeOf = new Map(nodes.map((n) => [n.id, (n.data as { nodeType?: string } | undefined)?.nodeType ?? '']))
+    const isMediaSource = (id: string) => {
+      const t = nodeTypeOf.get(id)
+      return t === 'image' || t === 'video'
+    }
     const seenEdge = new Set<string>()
     const edges = (Array.isArray(data.edges) ? data.edges : []).filter((e) => {
       if (!e?.source || !e?.target) return false
+      // context → reference 归一（仅媒体源；text/audio 的 context 是唯一合法语义）
+      if ((e.edgeType ?? 'context') === 'context' && isMediaSource(e.source)) {
+        e.edgeType = 'reference'
+        if (e.sourceHandle === 'context') e.sourceHandle = 'reference'
+      }
       const key = `${e.source}\u0000${e.target}\u0000${e.edgeType ?? 'context'}\u0000${e.sourceHandle ?? ''}\u0000${e.targetHandle ?? ''}`
       if (seenEdge.has(key)) return false
       seenEdge.add(key)
@@ -552,10 +576,10 @@ interface BoardState {
   /** 侧栏目录点击文件：已有节点则聚焦，否则在视口中心创建并聚焦。返回节点 id（制品流桥接驱动徽标用） */
   openFileToNode: (path: string, kind: BoardNodeKind, title: string) => string | undefined
   /** 第三阶段-11 重做（活文件）：.zyflow 工作流文件操作 */
-  /** 画板全部 wf 节点 → 按 srcFlow 归组写出 .zyflow 文件（产物保留版），从画板移除。
-   *  mode: 'current'=只关来源为 path 的节点 / 'all'=全部（各归各文件） /
-   *  'merge'=全部合并写入一个新文件。返回归档结果（无可关节点返回 null） */
-  closeFlows: (mode: 'current' | 'all' | 'merge', path?: string) => Promise<{ count: number; files: string[] } | null>
+  /** 关闭一个工作流组（2026-11-04 收缩：'all'/'merge' 模式随右键菜单项一并下线，
+   *  自动分组下连线即合并、删线即拆分，无需手动合并入口）：按连通分量归组写盘
+   *  （产物保留版），从画板移除，文件保留可双击重开。返回归档结果（无可关节点 null） */
+  closeFlows: (path: string) => Promise<{ count: number; files: string[] } | null>
   /** 读取 .zyflow 文件铺开到画板（追加语义；产物保留——design/assets 文件在则资源直接显示）。
    *  返回新建的 wf 节点数（失败 -1） */
   openFlowFile: (path: string) => Promise<number>
@@ -613,8 +637,10 @@ interface BoardState {
   updateNodeData: (id: string, patch: Record<string, unknown>) => void
   /** 真删除节点（wf 节点 Delete 语义：节点与关联边一并移除，非归档） */
   deleteNode: (id: string) => void
-  /** 连接两个 wf 节点（边类型：显式指定优先，否则按 sourceHandle 推断——image 命名 handle 即该语义） */
-  connectNodes: (sourceId: string, targetId: string, sourceHandle?: string | null, targetHandle?: string | null, edgeType?: CanvasEdgeType | null, weight?: number | null) => boolean
+  /** 连接两个 wf 节点（边类型：显式指定优先，否则按 sourceHandle 推断——image 命名 handle 即该语义）。
+   *  A1（2026-11-04）：返回结构化结果——手动 UI 调用方以 ok 为准（toast 已内置），
+   *  AI 工具层（canvas_connect handler）按 reason 细分错误码，不再"连线失败"一笔带过 */
+  connectNodes: (sourceId: string, targetId: string, sourceHandle?: string | null, targetHandle?: string | null, edgeType?: CanvasEdgeType | null, weight?: number | null) => ConnectResult
   /** 更新边属性（edgeType/weight）。P0 修复（2026-09）：CanvasEdge 齿轮面板旧实现
    *  useReactFlow().setEdges 直改 ReactFlow 内部 state——受控模式下绕过本 store，
    *  改动不落盘（.zyboard 重开即丢）、不触发 refLines/持久化订阅、任何 store 更新
@@ -624,8 +650,18 @@ interface BoardState {
   /** 删除一条边（UpstreamRefs 删线按钮用）。同 P0 修复背景：必须走 store 删除，
    *  否则 refLines 残留、落盘不丢。 */
   removeEdge: (id: string) => void
+  /** 批量删除边（2026-11-04 拖节点出组：二次确认后断其全部连线）。
+   *  单条 removeEdge 多次调用会触发 N 次全量 set + 订阅连锁——批量一次落定 */
+  removeEdges: (ids: string[]) => void
   /** 清空全部 wf 节点与边（applyTemplate 替换语义） */
   clearWfGraph: () => void
+  /** U2/A4（2026-11-04）：删除 wf 节点（批量）+ toast「撤销」；confirmOnHasOutput
+   *  时含产物节点先弹确认防线。返回 true=已删除 / false=取消 */
+  deleteNodesWithUndo: (ids: string[], opts?: { confirmOnHasOutput?: boolean }) => Promise<boolean>
+  /** 历史轮播条目删除（方案 §6.1，2026-11-04）：从节点 imageOutputs/videoHistory
+   *  移除一条；deleteFile=true 时先校验该 url 不被任何其他节点/边引用再删磁盘文件
+   *  （design/assets 下产物），随后修 selectedImageIndex/selectedVideoIndex 钳位 */
+  removeNodeMediaEntry: (nodeId: string, kind: 'image' | 'video', index: number, deleteFile: boolean) => Promise<void>
 }
 
 export const useBoardStore = create<BoardState>()((set, get) => ({
@@ -751,56 +787,30 @@ export const useBoardStore = create<BoardState>()((set, get) => ({
     return get().addNode(kind, { x, y }, { title, path, selected: false })
   },
 
-  // 第三阶段-11 重做（活文件）：wf 节点出现即有文件、实时保存、关闭三模式
-  closeFlows: async (mode, path) => {
+  // 第三阶段-11 重做（活文件）：wf 节点出现即有文件、实时保存；关闭=归档进文件
+  // 2026-11-04 自动分组：closeFlows 归档分组同引擎口径（连通分量），保证
+  // 「画板分组 ⇔ 文件分组」始终一致——关板归档出的文件就是引擎下次会认领的形态
+  closeFlows: async (path) => {
     const project = useAppStore.getState().project
-    if (!project) return null
-    let wfNodes = get().nodes.filter((n) => n.type === 'wf')
-    if (mode === 'current') {
-      if (!path) return null
-      wfNodes = wfNodes.filter((n) => (n.data as { srcFlow?: string }).srcFlow === path)
-    }
+    if (!project || !path) return null
+    const allWf = get().nodes.filter((n) => n.type === 'wf')
+    // 只关来源为 path 的节点
+    const wfNodes = allWf.filter((n) => (n.data as { srcFlow?: string }).srcFlow === path)
     if (wfNodes.length === 0) return null
     const wfIds = new Set(wfNodes.map((n) => n.id))
     const rootPath = typeof project.rootPath === 'string' ? project.rootPath : ''
 
-    // 分组：all/merge 归组策略不同——all 按来源各归各（无来源的合入序号新文件），
-    // merge 全部合入一个新文件（workflow-merged-N）
+    // 连通分量分组（与引擎同源；限定在本次关闭的节点集内）。
+    // 命名走 assignGroupFileNames 唯一出口（与引擎活文件同一套规则）——
+    // 验收反馈 #2：此前独立实现规则有差（无死文件排除/占用集口径不同），
+    // 归档名 ≠ 活文件名，每次打开关闭文件名来回跳。统一后关闭归档名 ==
+    // 该组打开时的活文件名，关闭再打开不再变名
     const groups = new Map<string, string[]>()
-    if (mode === 'merge') {
-      // 合并模式：找一个未占用的合并文件名
-      const exists = async (p: string): Promise<boolean> => {
-        try { await project.readFile(p); return true } catch { return false }
-      }
-      let merged = 'workflow-merged.zyflow'
-      let i = 2
-      while (await exists(merged)) {
-        merged = `workflow-merged-${i}.zyflow`
-        i++
-        if (i > 99) break
-      }
-      groups.set(merged, wfNodes.map((n) => n.id))
-    } else {
-      let nextSeq = 1
-      const takenNames = new Set<string>()
-      for (const n of wfNodes) {
-        const src = (n.data as { srcFlow?: string }).srcFlow
-        let key: string
-        if (src) {
-          key = src
-          takenNames.add(src)
-        } else {
-          let name = 'workflow.zyflow'
-          while (takenNames.has(name)) {
-            nextSeq += 1
-            name = `workflow-${nextSeq}.zyflow`
-          }
-          takenNames.add(name)
-          key = name
-        }
-        const list = groups.get(key) ?? []
-        list.push(n.id)
-        groups.set(key, list)
+    {
+      const comp = computeFlowGroups(wfNodes, get().edges)
+      const nameOf = assignGroupFileNames(comp, allWf)
+      for (const [g, name] of nameOf) {
+        groups.set(name, g.nodes.map((n) => n.id))
       }
     }
 
@@ -820,6 +830,9 @@ export const useBoardStore = create<BoardState>()((set, get) => ({
       }
     }
     if (files.length === 0) return null
+    // 归档文件从受管集释放：活文件生命周期结束（板上无节点），文件回归手工资产。
+    // 引擎下轮写盘不再把它当消失组清理目标（受管集已无此名）
+    for (const rel of files) flowManagedFiles.delete(rel)
     // 写盘成功后从画板移除（.zyboard 防抖订阅自动落盘）
     set((s) => ({
       nodes: s.nodes.filter((n) => !wfIds.has(n.id)),
@@ -887,8 +900,7 @@ export const useBoardStore = create<BoardState>()((set, get) => ({
       .filter((e) => idMap.has(e.source) && idMap.has(e.target))
       .map((e) => {
         const edgeType = (e.edgeType ?? 'context') as CanvasEdgeType
-        const color =
-          CANVAS_SOURCE_HANDLES.find((h) => h.id === edgeType)?.color ?? CANVAS_SOURCE_HANDLES[0].color
+        const color = handleColorOf(edgeType)
         return {
           id: `e_${idMap.get(e.source)}_${idMap.get(e.target)}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
           source: idMap.get(e.source)!,
@@ -901,6 +913,9 @@ export const useBoardStore = create<BoardState>()((set, get) => ({
         }
       })
     set((s) => ({ nodes: [...s.nodes, ...newNodes], edges: [...s.edges, ...newEdges] }))
+    // 铺开即受管（方案规则 8：旧 workflow-N 散文件重组）。登记后该文件进入
+    // 引擎的消失组清理范围——用户连线改动导致其节点并进别组时，空壳旧文件被清
+    flowManagedFiles.add(path)
     return newNodes.length
   },
 
@@ -1043,6 +1058,19 @@ export const useBoardStore = create<BoardState>()((set, get) => ({
       viewport: data.viewport,
       hydrated: true,
     })
+    // 受管集重登记（2026-11-04 自检 Bug1）：flowManagedFiles 是内存态，重启清空——
+    // 板上开着的组不登记回受管集的话，改名/拆分后的旧文件不会被当死文件清理
+    //（消失组清理三交集的第一道失守），目录残留孤儿 .zyflow。hydrate 时按
+    // 板上 wf 节点的 srcFlow 全集重建受管集：开着的组文件必然是本机制的活文件
+    //（srcFlow 只由引擎回写/openFlowFile 登记写入），closeFlows 归档的已删登记
+    // 不受影响（板上无节点不会在此复活）
+    flowManagedFiles.clear()
+    for (const n of get().nodes) {
+      if (n.type === 'wf') {
+        const src = (n.data as { srcFlow?: string }).srcFlow
+        if (src) flowManagedFiles.add(src)
+      }
+    }
   },
 
   closeNode: (id) => {
@@ -1123,16 +1151,39 @@ export const useBoardStore = create<BoardState>()((set, get) => ({
 
   removeNodesByPath: (path) => {
     const hit = (p?: string) => !!p && (p === path || p.startsWith(`${path}/`))
-    // .zyflow 删除：文件没了，来源它的 wf 节点失去归属（保留在画板，活文件
-    // 订阅会自动归入新 workflow.zyflow——删除文件≠删除画板内容，用户可反悔）
-    set((s) => ({
-      nodes: s.nodes.filter((n) => !hit(n.data.path)).map((n) =>
-        n.type === 'wf' && hit((n.data as { srcFlow?: string }).srcFlow)
-          ? { ...n, data: { ...n.data, srcFlow: undefined } }
-          : n,
-      ),
-      closedRecords: s.closedRecords.filter((r) => !hit(r.path)),
-    }))
+    // .zyflow 删除（2026-11-04 定稿：删除 = 删除整个工作流组）——
+    // 活文件机制下文件是画板状态的派生物：只删文件不删节点，引擎 0ms 内就会
+    // 重建文件（实测"删除不了"）。语义改为文件+组节点+连线一并删（文件就是
+    // 组的化身）。普通文件仍是只删文件不删节点（制品节点内容不依赖文件）。
+    const isZyflow = path.toLowerCase().endsWith('.zyflow')
+    if (isZyflow) {
+      set((s) => ({
+        nodes: s.nodes.filter((n) => {
+          if (hit(n.data.path)) return false
+          // 组节点（srcFlow 指向被删文件/其子路径）一并删
+          if (n.type === 'wf' && hit((n.data as { srcFlow?: string }).srcFlow)) return false
+          return true
+        }),
+        edges: s.edges.filter((e) => {
+          const gone = (id: string) => {
+            const n = s.nodes.find((x) => x.id === id)
+            if (!n) return false
+            return hit(n.data.path) || (n.type === 'wf' && hit((n.data as { srcFlow?: string }).srcFlow))
+          }
+          return !gone(e.source) && !gone(e.target)
+        }),
+        closedRecords: s.closedRecords.filter((r) => !hit(r.path)),
+      }))
+    } else {
+      set((s) => ({
+        nodes: s.nodes.filter((n) => !hit(n.data.path)),
+        closedRecords: s.closedRecords.filter((r) => !hit(r.path)),
+      }))
+    }
+    // 受管文件集中被删的文件/子路径同步移除（防消失组清理阶段误删用户已删路径）
+    for (const rel of [...flowManagedFiles]) {
+      if (rel === path || rel.startsWith(`${path}/`)) flowManagedFiles.delete(rel)
+    }
   },
 
   disposeSessionNodes: (sessionId) => {
@@ -1370,35 +1421,104 @@ export const useBoardStore = create<BoardState>()((set, get) => ({
     }))
   },
 
+  /** U2/A4（2026-11-04）：删除 wf 节点 + 可撤销。
+   *  快照被删节点与级联边 → toast「已删除 N 个节点」带「撤销」按钮 → 点击原样
+   *  回填（id 不换，历史产物 url 引用无损）。单步 undo 栈（后删覆盖前删）——
+   *  删除后反悔一次的场景足够，不做完整 undo 历史（过度设计）。
+   *  A4 防线：选中含产物已成功的节点时先 askConfirm 确认（防误删成片/定妆图）。
+   *  返回 true=已删除，false=用户取消 */
+  deleteNodesWithUndo: (ids, opts) => {
+    const { nodes, edges } = get()
+    const targets = nodes.filter((n) => n.type === 'wf' && ids.includes(n.id))
+    if (targets.length === 0) return Promise.resolve(false)
+    const idSet = new Set(targets.map((n) => n.id))
+    const cascEdges = edges.filter((e) => idSet.has(e.source) || idSet.has(e.target))
+    const snap = { nodes: targets, edges: cascEdges }
+    const restore = () => {
+      const cur = get()
+      // 幂等回填：仅加回当前已不存在的（撤销后用户又手动删过的不复活）
+      const backN = snap.nodes.filter((n) => !cur.nodes.some((x) => x.id === n.id))
+      const backE = snap.edges.filter((e) => !cur.edges.some((x) => x.id === e.id))
+      if (backN.length === 0 && backE.length === 0) return
+      set({ nodes: [...cur.nodes, ...backN], edges: [...cur.edges, ...backE] })
+    }
+    const doDelete = () => {
+      const cur = get()
+      const delSet = new Set(snap.nodes.map((n) => n.id))
+      set({
+        nodes: cur.nodes.filter((n) => !delSet.has(n.id)),
+        edges: cur.edges.filter((e) => !delSet.has(e.source) && !delSet.has(e.target)),
+      })
+      canvasToast(
+        targets.length === 1
+          ? `已删除「${String((targets[0].data as { title?: string }).title ?? targets[0].id)}」`
+          : `已删除 ${targets.length} 个工作流节点`,
+        'ok',
+        { label: '撤销', onClick: restore },
+      )
+      return true
+    }
+    if (opts?.confirmOnHasOutput) {
+      const withOutput = targets.filter((n) => {
+        const d = n.data as Record<string, unknown> | undefined
+        return (d?.status === 'success') || Array.isArray(d?.videoHistory) && (d?.videoHistory as unknown[]).length > 0 || Array.isArray(d?.imageOutputs) && (d?.imageOutputs as unknown[]).length > 0
+      })
+      if (withOutput.length > 0) {
+        // A4 防线弹窗是异步的 → 返回 Promise
+        return (async () => {
+          const ok = await useDialogStore.getState().askConfirm({
+            title: '删除含生成产物的节点',
+            message: `选中的 ${withOutput.length} 个节点已有生成产物（${withOutput.length === 1 ? '定妆图/镜头视频' : '视频/图片'}），删除后画板引用即消失（磁盘文件保留，可从产物面板找回）。确认删除？`,
+            danger: true,
+          })
+          if (!ok) return false
+          return doDelete()
+        })()
+      }
+    }
+    return Promise.resolve(doDelete())
+  },
+
   connectNodes: (sourceId, targetId, sourceHandle, targetHandle, edgeType, weight) => {
     const { edges, nodes } = get()
     // 扁平架构铁律：只有 wf 节点之间允许连线（文件节点无手柄，AI 工具层同校验）
     const src = nodes.find((n) => n.id === sourceId)
     const tgt = nodes.find((n) => n.id === targetId)
-    if (!src || !tgt || src.type !== 'wf' || tgt.type !== 'wf') return false
+    if (!src || !tgt) return { ok: false, reason: 'not_wf', message: `节点不存在：${!src ? sourceId : targetId}` }
+    if (src.type !== 'wf' || tgt.type !== 'wf') return { ok: false, reason: 'not_wf', message: '只有工作流节点之间允许连线（文件节点无手柄）' }
+    if (src.id === tgt.id) return { ok: false, reason: 'error', message: '不能连接节点自身' }
+    const srcType = (src.data as { nodeType?: string } | undefined)?.nodeType
     // 边类型：显式指定优先（AI canvas_connect），否则按 sourceHandle 推断（image 命名 handle 即该语义）
-    const resolved =
+    let resolved =
       edgeType ??
       (CANVAS_SOURCE_HANDLES.find((h) => h.id === sourceHandle)?.id as CanvasEdgeType | undefined) ??
       'context'
+    // 2026-11-04 手柄删 context 后的对齐修复：image/video 源的命名手柄里没有
+    // context（text/audio 保留单一无名 handle=上下文注入载体）。此前兜底/显式传
+    // context 都会给 image/video 源补写 sourceHandle='context'——指向不存在的
+    // handle，React Flow 边悬空不渲染。源端类型归一：image/video 上的 context
+    // 一律映射为 reference（通用参考语义最接近），text/audio 不变。
+    if (resolved === 'context' && (srcType === 'image' || srcType === 'video')) {
+      resolved = 'reference'
+    }
     // P1 修复（2026-09）：shot 边目标必须为 stitch 成片节点（PRD 铁律，之前仅靠 prompt 约束无运行时校验）——
     // 非法目标直接拒绝建边（跟随铁律校验的 return false 模式），toast 告知具体原因
-    // （AI 工具层同报 E_CONNECT 失败，双层兜底）
+    // （AI 工具层同报 E_CONNECT_SHOT_TARGET，双层兜底）
     if (resolved === 'shot' && (tgt.data as { nodeType?: string })?.nodeType !== 'stitch') {
       canvasToast('shot（镜头顺序）边只能连到 stitch 成片节点', 'warn')
-      return false
+      return { ok: false, reason: 'shot_target', message: 'shot（镜头顺序）边只能连到 stitch 成片节点' }
     }
     // 第三阶段-10：shot 边源必须为 video 节点——image 节点拉 shot 手柄到 stitch
     // 此前可建边（仅被 executor 静默过滤，无提示），UI 层补源端校验双端闭环
     if (resolved === 'shot' && (src.data as { nodeType?: string })?.nodeType !== 'video') {
       canvasToast('shot（镜头顺序）边的源必须是 video 视频节点（成片只串接视频镜头）', 'warn')
-      return false
+      return { ok: false, reason: 'shot_source', message: 'shot（镜头顺序）边的源必须是 video 视频节点（成片只串接视频镜头）' }
     }
     const w = weight ?? 100
-    const color = CANVAS_SOURCE_HANDLES.find((h) => h.id === resolved)?.color ?? CANVAS_SOURCE_HANDLES[0].color
-    // R72 手柄对位：image/video 源节点有 8 个语义命名手柄——边从对应颜色手柄出线
-    // （AI canvas_connect 不传 sourceHandle 时补写，视觉上线色=手柄色=边类型）
-    const srcType = (src.data as { nodeType?: string } | undefined)?.nodeType
+    const color = handleColorOf(resolved)
+    // R72 手柄对位：image/video 源节点有命名语义手柄——边从对应颜色手柄出线
+    // （AI canvas_connect 不传 sourceHandle 时补写，视觉上线色=手柄色=边类型；
+    //  srcType 已在上方 context 归一处声明）
     let effSourceHandle = sourceHandle ?? undefined
     if (!effSourceHandle && (srcType === 'image' || srcType === 'video')) {
       effSourceHandle = resolved
@@ -1414,7 +1534,7 @@ export const useBoardStore = create<BoardState>()((set, get) => ({
         (e.targetHandle ?? null) === (targetHandle ?? null) &&
         ((e.data as { edgeType?: string } | undefined)?.edgeType ?? 'context') === resolved,
     )
-    if (dup) return true
+    if (dup) return { ok: true, reason: 'dup', message: '边已存在（幂等）' }
     const edge: Edge = {
       id: `e_${sourceId}_${targetId}_${Date.now().toString(36)}`,
       source: sourceId,
@@ -1449,7 +1569,7 @@ export const useBoardStore = create<BoardState>()((set, get) => ({
       }
     }
     set({ edges: [...edges, edge] })
-    return true
+    return { ok: true }
   },
 
   updateEdgeData: (id, patch) => {
@@ -1468,10 +1588,7 @@ export const useBoardStore = create<BoardState>()((set, get) => ({
     }
     // edgeType 变更时同步 sourceHandle（视觉上线色=手柄色=边类型，与 connectNodes 补写逻辑对齐）
     const newType = patch.edgeType
-    const color =
-      newType
-        ? CANVAS_SOURCE_HANDLES.find((h) => h.id === newType)?.color ?? CANVAS_SOURCE_HANDLES[0].color
-        : undefined
+    const color = newType ? handleColorOf(newType) : undefined
     const srcType = (get().nodes.find((n) => n.id === cur.source)?.data as { nodeType?: string } | undefined)?.nodeType
     set({
       edges: edges.map((e) =>
@@ -1492,11 +1609,64 @@ export const useBoardStore = create<BoardState>()((set, get) => ({
     set({ edges: get().edges.filter((e) => e.id !== id) })
   },
 
+  removeEdges: (ids) => {
+    if (ids.length === 0) return
+    const kill = new Set(ids)
+    set({ edges: get().edges.filter((e) => !kill.has(e.id)) })
+  },
+
   clearWfGraph: () => {
     set((s) => ({
       nodes: s.nodes.filter((n) => n.type !== 'wf'),
       edges: [],
     }))
+  },
+
+  removeNodeMediaEntry: async (nodeId, kind, index, deleteFile) => {
+    const { nodes } = get()
+    const node = nodes.find((n) => n.id === nodeId)
+    if (!node || node.type !== 'wf') return
+    const arrKey = kind === 'image' ? 'imageOutputs' : 'videoHistory'
+    const selKey = kind === 'image' ? 'selectedImageIndex' : 'selectedVideoIndex'
+    const arr = (node.data as Record<string, unknown> | undefined)?.[arrKey] as Array<{ url?: string }> | undefined
+    if (!Array.isArray(arr) || index < 0 || index >= arr.length) return
+    const entry = arr[index]
+    const url = entry?.url ?? ''
+    // 1) 从历史数组移除 + 选中下标钳位（单条 patch 一次 updateNodeData，随订阅落盘）
+    const rest = arr.filter((_, i) => i !== index)
+    const curSel = Number((node.data as Record<string, unknown>)[selKey] ?? 0)
+    const nextSel = Math.max(0, Math.min(rest.length - 1, curSel > index ? curSel - 1 : curSel))
+    const patch: Record<string, unknown> = { [arrKey]: rest, [selKey]: nextSel }
+    // 显示=发送（2026-11-06 用户定稿）：删除的是当前选中条目 → 主 url/image
+    // 切到剩余选中那条（outputUrl 是下游上传取值，必须与展示一致）
+    if ((node.data as Record<string, unknown>).outputUrl === url && rest.length > 0) {
+      patch.outputUrl = rest[nextSel]?.url ?? ''
+      if (kind === 'image') patch.image = { url: rest[nextSel]?.url ?? '', source: 'generated' }
+    }
+    if (deleteFile && url) {
+      // 2) 磁盘文件删除：校验不被任何**其他**节点引用（粗粒度全文扫描，宁可拒删）
+      //    ——zyfile:/// 绝对 URL 取 design/assets/ 相对段，走 desktopAPI 删
+      const others = nodes.filter((n) => n.id !== nodeId)
+      const fileName = url.split('/').pop() ?? ''
+      if (fileName && others.some((n) => JSON.stringify(n.data ?? {}).includes(fileName))) {
+        canvasToast('该产物文件正被其他节点引用，仅从历史移除（未删磁盘文件）', 'warn')
+      } else {
+        try {
+          const desktop = (window as unknown as {
+            desktopAPI?: { deleteFile: (root: string, rel: string) => Promise<void>; exists: (root: string, rel: string) => Promise<boolean> }
+          }).desktopAPI
+          const rootPath = useAppStore.getState().project?.rootPath ?? ''
+          const m = decodeURIComponent(url).match(/design\/assets\/[^/?]+$/)
+          if (desktop && rootPath && m) {
+            if (await desktop.exists(rootPath, m[0])) await desktop.deleteFile(rootPath, m[0])
+          }
+        } catch (err) {
+          console.error('[removeNodeMediaEntry] 删磁盘文件失败:', err)
+          canvasToast('磁盘文件删除失败（已从历史移除）', 'warn')
+        }
+      }
+    }
+    get().updateNodeData(nodeId, patch)
   },
 }))
 
@@ -1613,110 +1783,208 @@ useBoardStore.subscribe((state, prev) => {
 })
 
 /* ============================================================
- * .zyflow 活文件订阅（第三阶段-11 重做）：画板 wf 节点 ⇔ 目录文件实时绑定
- * 用户心智：画板有 wf 节点 ⇒ 左侧目录必有对应 .zyflow 文件（打开态），
- * 无论新增节点/连线/改 prompt，800ms 内自动写进文件——关闭画板前无需
- * 任何"保存"动作（与 .zyboard 同款防抖模式）。
- * 归属规则：
- * - 打开 .zyflow 铺开的节点带 data.srcFlow（来源文件）→ 修改实时写回该文件
- * - 无 srcFlow 的 wf 节点（AI 新建/右键手动建）→ 自动归入 workflow.zyflow
- *   （已占用则 workflow-2/3…，按画板内已存在的 srcFlow 分配避撞）
- * 写盘用 serializeFlow（产物保留版）：status 有产物→success（重开显示资源），
- * 产物 url 相对化（跨目录复制即资源全带）。
- * 节点全部关闭后文件保留（活文件语义：文件即工作流，删除文件=删除工作流）。
+ * .zyflow 自动分组写盘引擎（2026-11-04 方案：连通分量 = 文件）
+ *
+ * 心智模型：文件是画板状态的**派生物**。每次写盘按 edges 计算 wf 节点
+ * 连通分量，每个分量落一个 .zyflow 文件：
+ * - 节点连上 → 两组并一组，文件立即自动合并（文件名认代表节点）
+ * - 断线 → 组立即拆分：大的组保留原文件名（srcFlow 多数沿用），
+ *   小的组按代表节点标题起新名
+ * - 孤立单节点 → 单节点文件（标题命名）
+ * - 撤销连线 → edges 回滚，下次写盘自然恢复原分组（不独立记账）
+ *
+ * 分级防抖（2026-11-04 用户定稿：立即，不留 5 秒等待）：
+ * - 结构变化（连线/断线/wf 节点增删）→ 0ms 立即落盘——用户操作后
+ *   文件树即时反映分组变化。0ms 仍走 setTimeout：同步代码块内的批量
+ *   连线（AI canvas_connect N 条）连续 set 被 clearTimeout 合并成
+ *   一次写盘，天然无中间态。
+ * - 纯内容变化（拖位置/改 prompt/SSE 执行态回写）→ 800ms 防抖——
+ *   帧级高频流不改变分组结构，与 .zyboard 同节奏合并落盘。
+ *
+ * 三道安全边界：
+ * 1. 新名防覆盖：起新文件名前查树上 .zyflow 全集——手工创建、从未铺开
+ *    的同名文件不被自动分组覆盖（重名避让递增）。
+ * 2. 删除守卫（消失组清理）：只删「受管集（本机制写过的）∩ 已无节点引用
+ *    （srcFlow 无认领）∩ 本轮无写入计划」的文件。closeFlows 归档的文件
+ *    主动移出受管集；用户手工文件永不在受管集中。
+ * 3. 串行化：写盘 promise 全部落定后按计划集判定删除，不存在"写一半判删"。
+ *
  * hydrated=false（项目切换加载中）跳过，防旧画板污染新项目。
  * ============================================================ */
 let flowSaveTimer: ReturnType<typeof setTimeout> | null = null
-/** 无来源节点的自动归属缓存（本轮会话内稳定，避免每次写盘换文件名） */
-let flowAutoAssign = new Map<string, string>() // nodeId → 相对路径
+/** 受管文件集：本机制创建/写过的 .zyflow 相对路径（删除守卫的第一道） */
+const flowManagedFiles = new Set<string>()
+/** srcFlow 回写守卫：回写触发的再订阅短路，防写盘风暴 */
+let flowWriting = false
+
+/**
+ * 分组文件名组装（2026-11-04 用户定稿：文件名永远跟随代表节点）——
+ * **引擎写盘与 closeFlows 归档共用的唯一命名出口**（验收反馈 #2：两套独立
+ * 实现规则有差 → 打开关闭各算一次名 → 文件名来回跳。统一后关闭归档名 ==
+ * 活文件名，打开关闭不再变名）。
+ * 组 → 文件名 = 目录前缀 + 代表节点基名 + .zyflow：
+ * - 基名 freshBaseFor（shot/自定义标题优先 > 类型中文兜底）——名实一致：
+ *   删掉代表节点/改标题/拆分后，文件名立即跟着新代表走，目录与画板对得上
+ * - 目录前缀取组内 srcFlow 众数的目录（子目录 .zyflow 铺开后写回原目录，
+ *   拖文件换目录后跟随新目录）；新组（无 srcFlow）落根目录
+ * 占用判定 = 树上 .zyflow 全集（防覆盖手工文件）∪ 已分配组名，冲突避让递增；
+ * 死文件（受管集无引用者）从占用集排除。
+ * 自家现名豁免：候选名恰为组当前 srcFlow 多数名时（组代表未变），该文件本归
+ * 此组——不避让直接回写，否则每轮写盘都会被自己的旧名挡成 -2。
+ */
+export function assignGroupFileNames(
+  groups: FlowGroup[],
+  allWfNodes: BoardNode[],
+): Map<FlowGroup, string> {
+  // 占用全集：树上现存（防覆盖手工文件）− 死文件（受管集无引用者，本轮清理——
+  // 不遮蔽新名，避免大组被死名挡成 -2 不收敛）。引用判定用**全量板上节点**
+  // 而非传入 groups：closeFlows 只关部分组时，未关闭组的活文件必须保持占用
+  const taken = new Set<string>()
+  collectZyflowPaths(useAppStore.getState().tree, taken)
+  const referenced = new Set<string>()
+  for (const n of allWfNodes) {
+    const src = (n.data as { srcFlow?: string }).srcFlow
+    if (src) referenced.add(src)
+  }
+  for (const rel of flowManagedFiles) {
+    if (!referenced.has(rel)) taken.delete(rel)
+  }
+  const out = new Map<FlowGroup, string>()
+  for (const g of groups) {
+    const vote = groupSrcFlowVote(g)
+    // 目录前缀：组来源文件所在目录（srcFlow 众数的目录段）
+    const dir = vote?.src.includes('/') ? `${vote.src.slice(0, vote.src.lastIndexOf('/'))}/` : ''
+    const base = freshBaseFor(g)
+    let candidate = `${dir}${base}.zyflow`
+    // 自家现名：srcFlow 多数名 == 候选名（代表节点没变，这就是本组的文件）
+    const own = vote?.src === candidate
+    let i = 2
+    while ([...out.values()].includes(candidate) || (!own && taken.has(candidate))) {
+      candidate = `${dir}${base}-${i}.zyflow`
+      i++
+      if (i > 999) break
+    }
+    taken.add(candidate)
+    out.set(g, candidate)
+  }
+  return out
+}
 
 useBoardStore.subscribe((state, prev) => {
   if (state.nodes === prev.nodes && state.edges === prev.edges) return
   if (!state.hydrated) return
   if (state.hydrated !== prev.hydrated) return
+  if (flowWriting) return
   // 没有任何 wf 节点变化则不动文件（制品节点编辑不触发 .zyflow 写盘）
   const wfChanged =
     state.nodes.some((n) => n.type === 'wf') || prev.nodes.some((n) => n.type === 'wf')
   if (!wfChanged) return
+  // 分级防抖：结构变化（边数/节点数变化）立即 0ms；纯内容变化 800ms。
+  // 结构变化判据：edges 数量变化 或 wf 节点数量变化——分组结果只依赖这两者
+  const wfCount = (arr: typeof state.nodes) => arr.reduce((acc, n) => acc + (n.type === 'wf' ? 1 : 0), 0)
+  const structural = state.edges.length !== prev.edges.length || wfCount(state.nodes) !== wfCount(prev.nodes)
+  const delay = structural ? 0 : 800
   if (flowSaveTimer) clearTimeout(flowSaveTimer)
   flowSaveTimer = setTimeout(() => {
     flowSaveTimer = null
     const cur = useBoardStore.getState()
     const project = useAppStore.getState().project
-    if (!project || !cur.hydrated) return
+    if (!project || !cur.hydrated || flowWriting) return
     const wfNodes = cur.nodes.filter((n) => n.type === 'wf')
     if (wfNodes.length === 0) {
-      // 画板已无 wf 节点：清归属缓存（下次新建重新分配）
-      flowAutoAssign = new Map()
+      // 板上已无 wf 节点：受管集收尾——残留受管文件即死组（内容已被 closeFlows
+      // 归档成新文件，或节点被用户删除），统一清掉后刷新树
+      if (flowManagedFiles.size > 0) {
+        const cleanup = [...flowManagedFiles]
+        flowManagedFiles.clear()
+        void Promise.allSettled(cleanup.map((rel) => project.deleteFile(rel).catch(() => {})))
+          .then(() => void useAppStore.getState().refreshTree())
+      }
       return
     }
     const rootPath = typeof project.rootPath === 'string' ? project.rootPath : ''
 
-    // 归属分组：srcFlow 优先，缓存其次，最后自动分配新文件名
-    const usedNames = new Set<string>()
-    for (const n of wfNodes) {
-      const src = (n.data as { srcFlow?: string }).srcFlow
-      if (src) usedNames.add(src)
-    }
-    const groups = new Map<string, string[]>()
-    let seq = 1
-    for (const n of wfNodes) {
-      let rel = (n.data as { srcFlow?: string }).srcFlow
-      if (!rel) rel = flowAutoAssign.get(n.id)
-      if (!rel) {
-        // 自动分配：workflow.zyflow，被占则递增（查画板内 srcFlow 与缓存全集）
-        let name = 'workflow.zyflow'
-        while (usedNames.has(name)) {
-          seq += 1
-          name = `workflow-${seq}.zyflow`
+    // ① 连通分量分组（孤立节点自成一组）
+    const groups = computeFlowGroups(wfNodes, cur.edges)
+    // ② 文件名组装（与 closeFlows 共用唯一出口——名随代表/防覆盖/自家豁免）
+    const nameOfGroup = assignGroupFileNames(groups, wfNodes)
+
+    // ③ srcFlow 回写：组内节点 srcFlow 更新为本组文件名（下轮写盘的沿用锚点 +
+    //    文件树打开态圆点依赖它）。同步 set 会再触发本订阅，flowWriting 短路防环
+    let srcPatch: Map<string, string> | null = null
+    for (const [g, name] of nameOfGroup) {
+      for (const n of g.nodes) {
+        if ((n.data as { srcFlow?: string }).srcFlow !== name) {
+          if (!srcPatch) srcPatch = new Map()
+          srcPatch.set(n.id, name)
         }
-        usedNames.add(name)
-        rel = name
-        flowAutoAssign.set(n.id, rel)
       }
-      const list = groups.get(rel) ?? []
-      list.push(n.id)
-      groups.set(rel, list)
+    }
+    if (srcPatch) {
+      flowWriting = true
+      try {
+        useBoardStore.setState({
+          nodes: cur.nodes.map((n) =>
+            srcPatch!.has(n.id)
+              ? { ...n, data: { ...n.data, srcFlow: srcPatch!.get(n.id) } }
+              : n,
+          ),
+        })
+      } finally {
+        flowWriting = false
+      }
     }
 
-    // 写回 + 持久化 srcFlow 到节点 data（文件树打开态圆点依赖它）
-    let srcFlowPatch: Map<string, string> | null = null
-    for (const n of wfNodes) {
-      const cur2 = (n.data as { srcFlow?: string }).srcFlow
-      const assigned = [...groups.entries()].find(([, ids]) => ids.includes(n.id))?.[0]
-      if (assigned && cur2 !== assigned) {
-        if (!srcFlowPatch) srcFlowPatch = new Map()
-        srcFlowPatch.set(n.id, assigned)
-      }
-    }
-    if (srcFlowPatch) {
-      // 先落 srcFlow（同步 state，触发一次重写盘收敛）
-      useBoardStore.setState({
-        nodes: cur.nodes.map((n) =>
-          srcFlowPatch.has(n.id)
-            ? { ...n, data: { ...n.data, srcFlow: srcFlowPatch.get(n.id) } }
-            : n,
-        ),
-      })
-    }
+    // ④ 写盘 + ⑤ 消失组清理（写盘 promise 全部落定后按计划集判删——串行化）
     const finalNodes = useBoardStore.getState().nodes.filter((n) => n.type === 'wf')
     const finalEdges = useBoardStore.getState().edges
-    for (const [rel, ids] of groups) {
-      const idSet = new Set(ids)
+    const writeTasks: Array<Promise<void>> = []
+    /** 本轮写入计划集（含失败目标——判删以计划为准，写失败不该连删） */
+    const plannedNames = new Set<string>([...nameOfGroup.values()])
+    let treeDirty = false
+    for (const [g, rel] of nameOfGroup) {
+      const idSet = g.ids
       const groupNodes = finalNodes.filter((n) => idSet.has(n.id))
       const groupEdges = finalEdges.filter((e) => idSet.has(e.source) && idSet.has(e.target))
       const flowData = serializeFlow(groupNodes, groupEdges, rootPath)
-      project
-        .writeFile(rel, JSON.stringify(flowData))
-        .then(() => {
-          // 新文件落盘后刷新文件树（首次自动开 workflow.zyflow 时树上才有条目）
-          if (rel === 'workflow.zyflow' || rel.startsWith('workflow-')) {
-            void useAppStore.getState().refreshTree()
-          }
-        })
-        .catch(() => {
-          // 写盘失败静默（只读目录）
-        })
+      writeTasks.push(
+        project
+          .writeFile(rel, JSON.stringify(flowData))
+          .then(() => {
+            if (!flowManagedFiles.has(rel)) treeDirty = true
+            flowManagedFiles.add(rel)
+          })
+          .catch(() => {
+            // 写盘失败静默（只读目录）
+          }),
+      )
     }
-  }, 800)
+    // 消失组 = 受管 ∩ 无写入计划 ∩ 无节点 srcFlow 引用（三交集，缺一不删）
+    const referenced = new Set<string>()
+    for (const n of finalNodes) {
+      const src = (n.data as { srcFlow?: string }).srcFlow
+      if (src) referenced.add(src)
+    }
+    const deletes = [...flowManagedFiles].filter(
+      (rel) => !plannedNames.has(rel) && !referenced.has(rel),
+    )
+    if (deletes.length > 0) {
+      for (const rel of deletes) writeTasks.push(
+        project
+          .deleteFile(rel)
+          .then(() => {
+            flowManagedFiles.delete(rel)
+            treeDirty = true
+          })
+          .catch(() => {
+            // 删除失败（外部占用等）：保留登记，下轮重试
+          }),
+      )
+    }
+    if (writeTasks.length > 0) {
+      void Promise.allSettled(writeTasks).then(() => {
+        if (treeDirty) void useAppStore.getState().refreshTree()
+      })
+    }
+  }, delay)
 })

@@ -68,6 +68,44 @@ function hex8(): string {
   return Array.from({ length: 4 }, () => Math.floor(Math.random() * 0x10000).toString(16).padStart(4, '0')).join('')
 }
 
+/** Windows 保留设备名（大小写不敏感）——文件名命中会被系统吞掉或报错 */
+const WIN_RESERVED = new Set(['CON', 'PRN', 'AUX', 'NUL', 'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9', 'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9'])
+
+/**
+ * 节点标题 → 产物文件名语义前缀（2026-11-04 产物语义化命名方案 §4.1）。
+ * 与后端 canvas_executor._slugify 同族规则：去 Windows 非法字符/emoji/控制字符，
+ * 分隔符归一连字符，截断 40 字符；shot 节点带编号时前缀补零（shot03_）；
+ * 清洗后为空回退 nodeType。旧文件不迁移（读取链路按 url 引用）。
+ */
+function slugifyTitle(title: unknown, nodeType: string, shotIndex?: unknown): string {
+  let prefix = ''
+  if (shotIndex !== undefined && shotIndex !== null && !Number.isNaN(Number(shotIndex))) {
+    const si = Math.trunc(Number(shotIndex))
+    if (si >= 0) prefix = `shot${String(si).padStart(2, '0')}_`
+  }
+  let cleaned = String(title ?? '')
+  // 去 emoji / 符号区 / 变体选择符 / 控制字符
+  cleaned = cleaned.replace(/[\u{1F000}-\u{1FFFF}\u{2600}-\u{27BF}\u{FE00}-\u{FE0F}\u{0000}-\u{001F}]/gu, '')
+  // Windows 非法字符 + 常用中英文分隔符 → 连字符
+  cleaned = cleaned.replace(/[\\/:*?"<>|：·—，。？！（）() ]/g, '-')
+  // 折叠连续连字符 + NTFS 尾陷阱（结尾空格/点会被系统静默剥离，§10-1）：首尾剥后截断
+  cleaned = cleaned.replace(/-{2,}/g, '-').replace(/^-+|-+$/g, '').replace(/[.\s]+$/, '').slice(0, 40).replace(/[.\s-]+$/, '')
+  if (!cleaned || WIN_RESERVED.has(cleaned.split('-')[0].toUpperCase())) {
+    cleaned = cleaned ? `${nodeType}-${cleaned}` : nodeType
+  }
+  return `${prefix}${cleaned}`
+}
+
+/** 产物落盘文件名：{语义前缀}_{hex8}{ext}（语义化命名，与后端同规范） */
+function assetFilename(title: unknown, nodeType: string, ext: string, shotIndex?: unknown): string {
+  return `${slugifyTitle(title, nodeType, shotIndex)}_${hex8()}${ext}`
+}
+
+/** 扩展名按节点类型（与后端 _download_asset 同口径） */
+function extFor(nodeType: string): string {
+  return nodeType === 'video' ? '.mp4' : nodeType === 'audio' ? '.mp3' : '.png'
+}
+
 /** Electron 桌面 API（本模块仅桌面端调用）——类型同 src/lib/fs.ts 的 DesktopFSAPI */
 interface DesktopFSLike {
   writeFileBase64: (rootPath: string, relPath: string, base64: string) => Promise<void>
@@ -108,10 +146,27 @@ async function downloadAsset(
   url: string,
   nodeType: string,
   authHeaders?: Record<string, string>,
+  title?: unknown,
+  shotIndex?: unknown,
 ): Promise<string | null> {
   const project = useAppStore.getState().project
   const rootPath = safeRootPath(project)
   if (!rootPath || !url) return null
+
+  // 形态 0：data: URI（网关 b64_json 直出产物）——本地解码直写盘，零网络。
+  // 此前落入"普通公开 URL"分支用 fetch(data:)，被 CSP connect-src 拦截
+  // （data: 不是 connect-src 协议），"生成成功但图片不落盘"。
+  const m = /^data:image\/(png|jpeg|jpg|webp|gif);base64,(.+)$/i.exec(url)
+  if (m) {
+    try {
+      const rel = `design/assets/${assetFilename(title, nodeType, extFor(nodeType), shotIndex)}`
+      await desktop()!.writeFileBase64(rootPath, rel, m[2])
+      return rel
+    } catch (e) {
+      console.error('[localExecutor] data URI 写盘失败:', (e as Error).message)
+      return null
+    }
+  }
 
   /** 主进程下载（大文件/鉴权端点）：llm:downloadAsset 返回 base64 分块写盘 */
   const viaMain = async (absUrl: string, headers?: Record<string, string>): Promise<string | null> => {
@@ -124,8 +179,7 @@ async function downloadAsset(
       console.error('[localExecutor] 下载落盘失败:', url.slice(0, 120), r.error ?? `HTTP ${r.status ?? '?'}`)
       return null
     }
-    const ext = nodeType === 'video' ? '.mp4' : nodeType === 'audio' ? '.mp3' : '.png'
-    const rel = `design/assets/${nodeType}_${hex8()}${ext}`
+    const rel = `design/assets/${assetFilename(title, nodeType, extFor(nodeType), shotIndex)}`
     await desktop()!.writeFileBase64(rootPath, rel, r.base64)
     return rel
   }
@@ -140,8 +194,7 @@ async function downloadAsset(
         const resp = await fetch(url, { headers: hdrs })
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
         const buf = await resp.arrayBuffer()
-        const ext = nodeType === 'video' ? '.mp4' : nodeType === 'audio' ? '.mp3' : '.png'
-        const rel = `design/assets/${nodeType}_${hex8()}${ext}`
+        const rel = `design/assets/${assetFilename(title, nodeType, extFor(nodeType), shotIndex)}`
         const bytes = new Uint8Array(buf)
         let bin = ''
         const CHUNK = 0x8000
@@ -162,8 +215,7 @@ async function downloadAsset(
     const resp = await fetch(url)
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
     const buf = await resp.arrayBuffer()
-    const ext = nodeType === 'video' ? '.mp4' : nodeType === 'audio' ? '.mp3' : '.png'
-    const filename = `${nodeType}_${hex8()}${ext}`
+    const filename = assetFilename(title, nodeType, extFor(nodeType), shotIndex)
     const rel = `design/assets/${filename}`
     // ArrayBuffer → base64（分块避免参数栈溢出）
     const bytes = new Uint8Array(buf)
@@ -198,7 +250,8 @@ async function pngComplete(rootPath: string, relPath: string): Promise<boolean> 
   }
 }
 
-/** ffmpeg 抽尾帧（尾帧链第三层保障）——与后端 _extract_last_frame_fallback 同构 */
+/** ffmpeg 抽尾帧（尾帧链第三层保障）——与后端 _extract_last_frame_fallback 同构。
+ *  outRel 语义化：{视频语义名}_lf_{hex}.png（沿用视频本体文件名，与视频聚簇） */
 async function extractLastFrameFallback(videoRel: string | null): Promise<string | null> {
   if (!videoRel) return null
   const project = useAppStore.getState().project
@@ -209,7 +262,9 @@ async function extractLastFrameFallback(videoRel: string | null): Promise<string
   try {
     const absVideo = `${rootPath}/${videoRel}`
     if (!(await fs.exists(rootPath, videoRel))) return null
-    const outRel = `design/assets/video_${hex8()}_lf.png`
+    // 语义前缀取视频本体文件名（去 ext），保尾帧图与视频文件名聚簇
+    const stem = videoRel.split('/').pop()?.replace(/\.[^.]+$/, '') || 'video'
+    const outRel = `design/assets/${stem}_lf_${hex8()}.png`
     const outAbs = `${rootPath}/${outRel}`
     const { rc } = await fs.ffmpegRun([
       '-y', '-sseof', '-0.1', '-i', absVideo,
@@ -477,6 +532,39 @@ function logUploadManifest(
   console.groupEnd()
 }
 
+/** 单节点取消注册表（2026-11-06 P1 队列单点取消）：nodeId → 独立 AbortController。
+ *  与共享 signal 组合成"任一触发即取消"（外部全停 / 队列单点停止都能中断该节点的
+ *  云端调用）。节点结束（成败/取消）自动注销。 */
+const nodeCancelMap = new Map<string, AbortController>()
+
+/** 取消单个正在执行的节点（任务栏队列条目停止按钮）。
+ *  返回是否命中（节点不在执行中时 false——已结束的取消无意义） */
+export function cancelCanvasNode(nodeId: string): boolean {
+  const ac = nodeCancelMap.get(nodeId)
+  if (!ac) return false
+  ac.abort()
+  nodeCancelMap.delete(nodeId)
+  return true
+}
+
+/** 外部 signal + 节点独立 signal 的组合监听器：任一触发即中断节点调用 */
+function combinedSignal(nodeId: string, outer: AbortSignal | undefined): AbortSignal | undefined {
+  if (!outer) {
+    const ac = new AbortController()
+    nodeCancelMap.set(nodeId, ac)
+    return ac.signal
+  }
+  if (outer.aborted) {
+    const ac = new AbortController()
+    ac.abort()
+    return ac.signal
+  }
+  const ac = new AbortController()
+  nodeCancelMap.set(nodeId, ac)
+  outer.addEventListener('abort', () => ac.abort(), { once: true })
+  return ac.signal
+}
+
 /** 调云端 /canvas/node-execute（查模型→调 API→计费），返回生成结果 URL */
 async function callCloudNodeExecute(
   node: Node,
@@ -522,9 +610,15 @@ async function callCloudNodeExecute(
         const { done, value } = await reader.read()
         if (done) break
         buf += decoder.decode(value, { stream: true })
-        // 按行扫描：取第一个 data: 前缀行
+        // 按行扫描：取第一个 data: 前缀行。
+        // 关键（2026-11-06 空图二阶事故修复）：只解析「确认完整」的行——split
+        // 出的最后一段可能只是半行（chunk 边界截断，b64_json 产物时终态 data 行
+        // 达 MB 级跨多个 chunk 到达），对半行 JSON.parse 必炸且被误报"SSE data
+        // 解析失败"。只有换行结尾之前的行才完整；半行留在 buf 等下一 chunk 拼
         const lines = buf.split('\n')
-        for (const line of lines) {
+        const completeCount = buf.endsWith('\n') ? lines.length : lines.length - 1
+        for (let i = 0; i < completeCount; i++) {
+          const line = lines[i]
           if (line.startsWith('data:')) {
             const jsonStr = line.slice(5).trim()
             try {
@@ -619,7 +713,7 @@ async function runStitchNode(
     if (s.local_path && (await fs.exists(rootPath, s.local_path))) {
       segAbs = `${rootPath}/${s.local_path}`
     } else {
-      const rel = await downloadAsset(s.url, 'video')
+      const rel = await downloadAsset(s.url, 'video', undefined, s.title, s.shot_index)
       if (rel) segAbs = `${rootPath}/${rel}`
     }
     if (!segAbs) {
@@ -645,7 +739,8 @@ async function runStitchNode(
   }
 
   const transition = (nodeData.transition as string) || 'cut'
-  const outRel = `design/assets/stitch_${hex8()}.mp4`
+  const stitchTitle = slugifyTitle(nodeData.title ?? '', 'stitch')
+  const outRel = `design/assets/stitch-${stitchTitle}_${hex8()}.mp4`
   const outAbs = `${rootPath}/${outRel}`
   let rc = -1
   let stderr = ''
@@ -881,7 +976,10 @@ export async function executeCanvasLocal(
         // 转换后全是 base64，无法对账哪张是哪张
         logUploadManifest(ntype, String(ndata.title ?? ''), resolved)
         const cloudInputs = await toCloudInputs(resolved)
-        const result = await callCloudNodeExecute(node, cloudInputs, customModels, signal)
+        // P1 单点取消：独立 signal 挂进注册表（cancelCanvasNode 可中断本调用），
+        // 与共享 signal 组合——外部全停/队列单点停止任一触发即取消
+        const nodeSignal = combinedSignal(nid, signal)
+        const result = await callCloudNodeExecute(node, cloudInputs, customModels, nodeSignal)
 
         if (!result.ok) {
           emit({ type: 'node_error', node_id: nid, error: result.error })
@@ -892,11 +990,12 @@ export async function executeCanvasLocal(
         const { output_urls: outputUrls, plain_text: plainText, last_frame_url: lastFrameUrl, download_headers: dlHeaders } = result.data
 
         // 下载落盘（image/video/audio）——平台模型产物鉴权头透传主进程下载
+        // 文件名语义化（2026-11-04）：携带节点 title + shotIndex 前缀
         const authHeaders = dlHeaders ?? undefined
         const localPaths: (string | null)[] = []
         if (['image', 'video', 'audio'].includes(ntype)) {
           for (const u of outputUrls) {
-            localPaths.push(await downloadAsset(u, ntype, authHeaders))
+            localPaths.push(await downloadAsset(u, ntype, authHeaders, ndata.title, ndata.shotIndex))
           }
         }
         const localPath = localPaths[0] ?? null
@@ -920,7 +1019,7 @@ export async function executeCanvasLocal(
         let lastFrameLocal: string | null = null
         if (ntype === 'video' && lastFrameUrl) {
           for (let attempt = 0; attempt < 3; attempt++) {
-            const rel = await downloadAsset(lastFrameUrl, 'image', authHeaders)
+            const rel = await downloadAsset(lastFrameUrl, 'image', authHeaders, ndata.title, ndata.shotIndex)
             if (rel && (await pngComplete(rootPath, rel))) {
               lastFrameLocal = rel
               break
@@ -971,6 +1070,8 @@ export async function executeCanvasLocal(
         }
       } finally {
         clearInterval(progressTimer)
+        // P1 单点取消：节点结束（成败/取消）注销——注册表只持有运行中节点
+        nodeCancelMap.delete(nid)
       }
     }))
 

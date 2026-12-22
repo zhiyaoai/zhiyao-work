@@ -559,7 +559,9 @@ export async function executeOne(call: ToolCall, streamMode?: AppMode, signal?: 
     // meta + 首尾各 30 行 + 落盘路径 + 续读指引（对标 Claude Code BASH_MAX_OUTPUT_LENGTH）。
     // 落盘失败静默退化为旧截断行为（不阻塞工具结果返回）
     const gated = await applyDiskThresholdGate(call, result)
-    t.done(gated.success, gated.message)
+    // P0（2026-11-11）：把结果内容文本传给 trace（tool_end 记录字节数+摘要）——
+    // MCP 空结果类故障此前在日志里零证据。data 为 meta 行的旧工具保持原状（undefined 不记）
+    t.done(gated.success, gated.message, typeof gated.content === 'string' ? gated.content : undefined)
     return gated
   } catch (e) {
     const message = `工具执行内部异常: ${e instanceof Error ? e.message : String(e)}`
@@ -750,13 +752,46 @@ async function executeOneInner(call: ToolCall, streamMode: AppMode | undefined, 
             })
           }
           const result = res.result ?? {}
-          // 把 MCP 结果序列化给 AI 看
-          // P1 修复（2026-09）：截断时在 meta 中标记 E_MCP_TRUNCATED（success 仍为 true，
-          // 结果部分可用），让模型知道内容被截断、可缩小范围重新查询；不再静默丢尾
+          // P0 修复（2026-11-11）：MCP CallToolResult 的文本在 content[].text 里
+          // （text/image/resource 三类块），此前直接 JSON.stringify 整个 result——
+          // 模型看到的是 {"content":[{"type":"text","text":"..."}]} 的包装结构，
+          // 部分模型无法解包；且 content 为空时序列化成 {"content":[]} 仍是"成功"。
+          // 现在优先提取 content[].text 拼接为正文；content 为空且无结构化结果
+          // 时按失败处理（E_MCP_EMPTY_RESULT），不再静默包装成成功
           const MAX_MCP_RESULT_CHARS = 8000
-          const rawResultText = typeof result === 'string'
-            ? result
-            : JSON.stringify(result, null, 2)
+          let rawResultText: string
+          if (typeof result === 'string') {
+            rawResultText = result
+          } else if (
+            result && typeof result === 'object' && Array.isArray((result as { content?: unknown }).content)
+          ) {
+            const blocks = (result as { content: unknown[] }).content
+            const texts = blocks
+              .map((b) => (b && typeof b === 'object' && typeof (b as { text?: unknown }).text === 'string'
+                ? (b as { text: string }).text : ''))
+              .filter(Boolean)
+            const nonTextCount = blocks.filter(
+              (b) => !(b && typeof b === 'object' && typeof (b as { text?: unknown }).text === 'string'),
+            ).length
+            rawResultText = texts.join('\n')
+            if (nonTextCount > 0) {
+              rawResultText += `${rawResultText ? '\n' : ''}（另有 ${nonTextCount} 个非文本内容块，如图片/资源，已省略）`
+            }
+            // 空 content：无任何文本块且无结构化字段 → 失败（此前是"成功 + {"content":[]}"）
+            if (!rawResultText.trim()) {
+              const keys = Object.keys(result as Record<string, unknown>).filter((k) => k !== 'content')
+              if (keys.length === 0) {
+                return failResult({
+                  tool, target: tool, category: 'error', err_code: 'E_MCP_EMPTY_RESULT',
+                  message: `MCP 调用返回空结果: ${serverName}.${toolName}（server 响应 content 为空，请检查 server 日志/上游 token/网络）`, summary,
+                })
+              }
+              // 有结构化字段（structuredContent 等）则序列化兜底
+              rawResultText = JSON.stringify(result, null, 2)
+            }
+          } else {
+            rawResultText = JSON.stringify(result, null, 2)
+          }
           const truncated = rawResultText.length > MAX_MCP_RESULT_CHARS
           const resultText = truncated
             ? rawResultText.slice(0, MAX_MCP_RESULT_CHARS)

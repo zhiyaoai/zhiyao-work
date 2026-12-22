@@ -31,6 +31,16 @@ export type CanvasExecuteResult =
       message: string
     }
 
+/** connect 的结构化结果（A1，2026-11-04）：AI 工具层按 reason 细分 err_code，
+ *  dup=true 是幂等成功非错误。与 CanvasExecuteResult 同构的"调用方能区分失败原因"模式 */
+export type CanvasConnectResult =
+  | { ok: true; reason?: 'dup' }
+  | {
+      ok: false
+      reason: 'not_wf' | 'shot_target' | 'shot_source' | 'error'
+      message: string
+    }
+
 /** 画板操作接口（由 useFlowGraphStore 注册） */
 export interface CanvasApi {
   getSnapshot: () => { nodes: Node[]; edges: Edge[] }
@@ -38,11 +48,21 @@ export interface CanvasApi {
   addNodes: (nodes: Array<{ type: CanvasNodeType; data?: Record<string, unknown>; position?: { x: number; y: number } }>, autoLayout?: boolean) => string[]
   updateNode: (id: string, patch: Record<string, unknown>) => boolean
   deleteNode: (id: string) => boolean
-  connect: (sourceId: string, targetId: string, sourceHandle?: string | null, targetHandle?: string | null, edgeType?: CanvasEdgeType | null, weight?: number | null) => boolean
+  connect: (sourceId: string, targetId: string, sourceHandle?: string | null, targetHandle?: string | null, edgeType?: CanvasEdgeType | null, weight?: number | null) => CanvasConnectResult
+  /** A3（2026-11-04）：更新边属性（edgeType/weight），AI 工具层 canvas_update_edge 用 */
+  updateEdgeData: (id: string, patch: { edgeType?: CanvasEdgeType; weight?: number }) => boolean
+  /** A3（2026-11-04）：删除边，AI 工具层 canvas_disconnect 用 */
+  removeEdge: (id: string) => void
+  /** A2（2026-11-04）：单节点执行（复用手动生成按钮的 executeNode，闸门同款） */
+  executeNode: (nodeId: string) => Promise<CanvasExecuteResult>
+  /** 全图执行（拓扑分层） */
   execute: () => Promise<CanvasExecuteResult>
-  applyTemplate: (graph: { nodes: Array<{ id: string; type: string; data: Record<string, unknown>; position?: { x: number; y: number } }>; edges: Array<{ source: string; target: string; sourceHandle?: string; targetHandle?: string; edgeType?: string; edge_type?: string; weight?: number }> }) => Record<string, string>
-  /** 一键整理：全部节点按当前连线关系重排为拓扑分层布局 */
-  autoLayout: () => boolean
+  /** G（2026-11-04）：一键整理；scope='recent' 只重排最近一批 AI 新增节点（lastBatchIds），
+   *  'all' 全图重排（旧行为）。返回影响节点数，0=无可布局节点 */
+  autoLayout: (scope?: 'all' | 'recent') => number
+  /** H（2026-11-04）：应用模板。画板已有 wf 节点且未传 confirm_clear 时返回
+   *  E_APPLY_WILL_CLEAR 拦截（不清空）；确认或空画板放行。 */
+  applyTemplate: (graph: { nodes: Array<{ id: string; type: string; data: Record<string, unknown>; position?: { x: number; y: number } }>; edges: Array<{ source: string; target: string; sourceHandle?: string; targetHandle?: string; edgeType?: string; edge_type?: string; weight?: number }> }, confirmClear?: boolean) => Record<string, string> | { error: 'E_APPLY_WILL_CLEAR'; node_count: number; titles: string[] }
 }
 
 class CanvasBridge {
@@ -74,9 +94,15 @@ class CanvasBridge {
         type: n.type,
         title: (n.data as Record<string, unknown>)?.title || '',
         status: (n.data as Record<string, unknown>)?.status || 'idle',
+        // J（2026-11-04）：补 position——storyboard 锚点布局需读镜头坐标；
+        // AI 侧也可用于描述画板分区（成本可忽略）
+        position: { x: n.position.x, y: n.position.y },
         data: (n.data ?? {}) as Record<string, unknown>,
       })),
       edges: edges.map((e) => ({
+        // A3（2026-11-04）：补边 id——canvas_update_edge / canvas_disconnect 按 id
+        // 精确寻址，此前快照只有 source/target/AI 无法指定"哪条边"
+        id: e.id,
         source: e.source,
         target: e.target,
         sourceHandle: e.sourceHandle ?? null,
@@ -107,9 +133,20 @@ class CanvasBridge {
     return this.api.deleteNode(id)
   }
 
-  connect(sourceId: string, targetId: string, sourceHandle?: string | null, targetHandle?: string | null, edgeType?: CanvasEdgeType | null, weight?: number | null): boolean {
-    if (!this.api) return false
+  connect(sourceId: string, targetId: string, sourceHandle?: string | null, targetHandle?: string | null, edgeType?: CanvasEdgeType | null, weight?: number | null): CanvasConnectResult {
+    if (!this.api) return { ok: false, reason: 'error', message: '画板未就绪' }
     return this.api.connect(sourceId, targetId, sourceHandle, targetHandle, edgeType, weight)
+  }
+
+  /** A3（2026-11-04）：更新边属性 */
+  updateEdgeData(id: string, patch: { edgeType?: CanvasEdgeType; weight?: number }): boolean {
+    if (!this.api) return false
+    return this.api.updateEdgeData(id, patch)
+  }
+
+  /** A3（2026-11-04）：删除边 */
+  removeEdge(id: string): void {
+    this.api?.removeEdge(id)
   }
 
   async execute(): Promise<CanvasExecuteResult> {
@@ -117,14 +154,21 @@ class CanvasBridge {
     return this.api.execute()
   }
 
-  applyTemplate(graph: CanvasApi['applyTemplate'] extends (g: infer G) => Record<string, string> ? G : never): Record<string, string> {
-    if (!this.api) return {}
-    return this.api.applyTemplate(graph)
+  /** A2（2026-11-04）：单节点执行（闸门与手动生成按钮同款） */
+  async executeNode(nodeId: string): Promise<CanvasExecuteResult> {
+    if (!this.api) return { ok: false, reason: 'not_ready', message: '画板未就绪' }
+    return this.api.executeNode(nodeId)
   }
 
-  autoLayout(): boolean {
-    if (!this.api) return false
-    return this.api.autoLayout()
+  applyTemplate(graph: Parameters<CanvasApi['applyTemplate']>[0], confirmClear?: boolean): ReturnType<CanvasApi['applyTemplate']> {
+    if (!this.api) return {}
+    return this.api.applyTemplate(graph, confirmClear)
+  }
+
+  /** G（2026-11-04）：scope 默认 'all'（旧行为）；'recent' 只重排最近一批新增节点 */
+  autoLayout(scope: 'all' | 'recent' = 'all'): number {
+    if (!this.api) return 0
+    return this.api.autoLayout(scope)
   }
 }
 

@@ -1,4 +1,4 @@
-﻿import { useState, useEffect, useRef } from 'react'
+﻿﻿import { useState, useEffect, useRef } from 'react'
 import { Minus, Square, X, Copy, Plus, Cpu, Gem, User, Settings, Info, LogOut, ChevronDown, Loader2, Check } from 'lucide-react'
 import { useAppStore, persistProjectTabs } from '@/store/useAppStore'
 import { useAuthStore } from '@/store/useAuthStore'

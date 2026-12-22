@@ -263,7 +263,10 @@ export const TOOL_META: Record<string, { label: string; desc: string }> = {
   canvas_auto_layout: { label: '自动布局', desc: '自动整理画板节点位置，连线不交叉更整齐' },
   canvas_delete_node: { label: '删除节点', desc: '删除画板上的节点' },
   canvas_connect: { label: '连接节点', desc: '用线连接两个画板节点' },
+  canvas_update_edge: { label: '更新连线', desc: '修改连线的类型或权重' },
+  canvas_disconnect: { label: '断开连线', desc: '删除两个画板节点之间的连线' },
   canvas_execute: { label: '执行画布', desc: '按连线顺序执行画板工作流' },
+  canvas_execute_node: { label: '执行单节点', desc: '单独执行画板上的一个节点' },
   canvas_apply_template: { label: '应用模板', desc: '把模板内容应用到画板节点' },
   canvas_script_to_storyboard: { label: '剧本分镜', desc: '把剧本文本拆解成分镜节点序列' },
   // 智能体与记忆

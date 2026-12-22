@@ -44,6 +44,7 @@ import type {
 } from '@/lib/canvas/types'
 import { resolveCaps, clampToOptions, sortedDurations, type ModelCapabilities } from '@/lib/canvas/capabilities'
 import { useAuthStore } from '@/store/useAuthStore'
+import { useAppStore } from '@/store/useAppStore'
 import { API_BASE_URL } from '@/config/app'
 import { useSettingsStore } from '@/store/useSettingsStore'
 import { useBoardStore } from '@/store/useBoardStore'
@@ -75,6 +76,9 @@ export interface NodeCallbacks {
   onExecuteNode: (id: string) => void
   onUploadImage: (id: string, file: File) => void
   onSetDefaultModel: (kind: 'image' | 'video' | 'audio', modelId: string, scope: 'global' | 'board') => void
+  /** 历史条目删除（方案 §6.1，2026-11-04）：kind=image/video、index=历史下标；
+   *  deleteFile=true 时连带删磁盘文件（先校验无其他节点引用）。二选一弹窗在 store action 内 */
+  onDeleteMedia: (id: string, kind: 'image' | 'video', index: number, deleteFile: boolean) => void
   uploadingNodeIds: Set<string>
   executingNodeIds: Set<string>
 }
@@ -203,8 +207,150 @@ function ShotBadge({ shotIndex, shotGroup, onChange }: {
 }
 
 /* ============================================================
- * demo 排版：紧凑状态行（右上角，dot + 文案，ok/run/warn 三色语义）
+ * 节点标题行内重命名（2026-11-04 方案 §5.1，问题 B）
+ * 双击标题 → <input> 全选；Enter 确认 / Esc 取消 / 失焦确认。
+ * 确认走 ctx.onChange(id, { title }) → updateNodeData → .zyflow 活文件
+ * 订阅落盘，底层链路零改动。输入态 nodrag 防拖动（React Flow 拖节点）。
  * ============================================================ */
+function NodeTitleInput({ nodeId, title, className }: {
+  nodeId: string
+  title: string
+  className: string
+}) {
+  const ctx = useContext(NodeCallbackContext)
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState('')
+  const commit = () => {
+    const v = draft.trim()
+    if (v && v !== title) ctx?.onChange(nodeId, { title: v })
+    setEditing(false)
+  }
+  if (editing) {
+    return (
+      <input
+        autoFocus
+        value={draft}
+        onFocus={(e) => e.target.select()}
+        className={`nodrag nowheel min-w-0 flex-1 rounded border border-zy-accent/60 bg-zy-bg-soft px-1 text-[inherit] font-[inherit] outline-none ${className}`}
+        onClick={(e) => e.stopPropagation()}
+        onDoubleClick={(e) => e.stopPropagation()}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          e.stopPropagation()
+          if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
+          if (e.key === 'Escape') setEditing(false)
+        }}
+      />
+    )
+  }
+  return (
+    <span
+      className={`min-w-0 flex-1 truncate cursor-text ${className}`}
+      title="双击重命名"
+      onDoubleClick={(e) => {
+        e.stopPropagation()
+        setDraft(title)
+        setEditing(true)
+      }}
+    >
+      {title}
+    </span>
+  )
+}
+
+/* ============================================================
+ * 历史轮播条目删除按钮（方案 §6.1，2026-11-04，问题 D）
+ * 当前预览帧右上角 ×：左键=仅从历史移除；右键=同时删除磁盘文件（显式意图）。
+ * 删磁盘文件走 store removeNodeMediaEntry（先校验无其他节点引用，拒删时仅移除）。
+ * ============================================================ */
+function MediaHistoryDeleteButton({ id, kind, index }: {
+  id: string
+  kind: 'image' | 'video'
+  index: number
+}) {
+  const ctx = useContext(NodeCallbackContext)
+  if (!ctx?.onDeleteMedia) return null
+  return (
+    <Tooltip label={`删除这一版：左键仅从历史移除 / 右键连带删磁盘文件`}>
+      <button
+        onClick={(e) => {
+          e.stopPropagation()
+          void ctx.onDeleteMedia!(id, kind, index, false)
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          void ctx.onDeleteMedia!(id, kind, index, true)
+        }}
+        className="absolute right-1 top-1 z-10 flex h-5 w-5 items-center justify-center rounded-full bg-black/60 text-white/80 transition-colors hover:bg-red-500/80 hover:text-white"
+      >
+        <X className="h-3 w-3" />
+      </button>
+    </Tooltip>
+  )
+}
+
+/* ============================================================
+ * 失效产物校验（方案 §6.3，2026-11-04，问题 E）
+ * 仅校验当前预览主 url（历史轮播条目切到才查——惰性，防 100 节点 × 磁盘 IO）。
+ * 失效显示「产物丢失」占位，不自动清空 url（文件可能被移回来）。
+ * zyfile:/// 与绝对路径形态走 desktopAPI.exists；网关 http URL 不校验（远端随时可拉）。
+ * ============================================================ */
+/* 并发闸（模块级）：打开 .zyflow 铺开 N 个含产物节点 = N 次 desktopAPI.exists
+ * IPC。无闸时一次性全发（100 节点场景占满 fs 线程池）——方案 §6.3 要求节流
+ * 一次最多 20 个并发，简单信号量实现：超发的排队等令牌（FIFO），不丢请求 */
+const existsGate = (() => {
+  let active = 0
+  const queue: Array<() => void> = []
+  const MAX = 20
+  return {
+    acquire: async () => {
+      if (active < MAX) { active++; return }
+      await new Promise<void>((resolve) => queue.push(resolve))
+      active++
+    },
+    release: () => {
+      active--
+      const next = queue.shift()
+      if (next) next()
+    },
+  }
+})()
+
+function useMediaMissing(url: string | undefined | null): boolean {
+  const [missing, setMissing] = useState(false)
+  useEffect(() => {
+    let cancelled = false
+    setMissing(false)
+    if (!url) return
+    const isLocal = url.startsWith('zyfile:///') || /^[a-zA-Z]:[\\/]/.test(url) || url.includes('design/assets/')
+    if (!isLocal) return
+    void (async () => {
+      await existsGate.acquire()
+      try {
+        if (cancelled) return
+        const desktop = (window as unknown as {
+          desktopAPI?: { exists: (root: string, rel: string) => Promise<boolean> }
+        }).desktopAPI
+        if (!desktop) return
+        const rootPath = useAppStore.getState().project?.rootPath ?? ''
+        if (!rootPath) return
+        const norm = decodeURIComponent(url).replace(/\\/g, '/')
+        const m = norm.match(/design\/assets\/[^?#]+/)
+        if (!m) return
+        const ok = await desktop.exists(rootPath, m[0])
+        if (!cancelled) setMissing(!ok)
+      } catch {
+        /* 校验失败静默——不阻塞正常渲染 */
+      } finally {
+        existsGate.release()
+      }
+    })()
+    return () => { cancelled = true }
+  }, [url])
+  return missing
+}
 function NodeStatusChip({ status, progress, retry }: { status: string; progress: number; retry: number }) {
   const t = useWfTheme()
   const cfg =
@@ -965,9 +1111,8 @@ export function CanvasNodeView({ id, data, type, selected, dragging }: NodeProps
   const currentVideo = videoHistory[selectedVideoIndex]
   const imgUrl = currentImage?.url || outputUrl
   const vidUrl = currentVideo?.url || outputUrl
-  // P0-2：本批次变体网格（对标 Midjourney 2×2），outputUrls 为本次生成的多变体
-  const batchUrls = (data?.outputUrls as string[] | undefined) ?? []
-  const batchStart = Math.max(0, imageOutputs.length - batchUrls.length)
+  // §6.3 失效产物惰性校验：仅当前预览主 url（image 看 imgUrl、video 看 vidUrl）
+  const previewMissing = useMediaMissing(canvasType === 'video' ? vidUrl : imgUrl)
 
   return (
     <div
@@ -1013,7 +1158,7 @@ export function CanvasNodeView({ id, data, type, selected, dragging }: NodeProps
           </div>
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
-              <span className={`block text-sm font-medium truncate ${t.title}`}>{title}</span>
+              <NodeTitleInput nodeId={id} title={title} className={`block text-sm font-medium ${t.title}`} />
               <ShotBadge
                 shotIndex={data?.shotIndex as number | undefined}
                 shotGroup={data?.shotGroup as string | undefined}
@@ -1042,7 +1187,7 @@ export function CanvasNodeView({ id, data, type, selected, dragging }: NodeProps
         /* ---------- demo 紧凑头部（媒体节点） ---------- */
         <div className="relative mb-1.5 flex items-center gap-1.5 px-0.5">
           <Icon className={`h-3.5 w-3.5 shrink-0 ${t.faint}`} />
-          <span className={`min-w-0 flex-1 truncate text-[11.5px] font-medium ${t.title}`}>{title}</span>
+          <NodeTitleInput nodeId={id} title={title} className={`text-[11.5px] font-medium ${t.title}`} />
           <ShotBadge
             shotIndex={data?.shotIndex as number | undefined}
             shotGroup={data?.shotGroup as string | undefined}
@@ -1118,7 +1263,16 @@ export function CanvasNodeView({ id, data, type, selected, dragging }: NodeProps
             style={{ aspectRatio: normAR((data.aspectRatio as string) || '1:1') }}
           >
             {imgUrl ? (
-              <img src={imgUrl} alt={title} className="w-full h-full object-contain" draggable={false} />
+              previewMissing ? (
+                /* §6.3 失效占位：不自动清 url（文件可能被移回来） */
+                <div className="flex h-full min-h-[140px] flex-col items-center justify-center gap-1 text-amber-400/80">
+                  <ImageIcon className="w-8 h-8" />
+                  <span className="text-[10px]">产物丢失（文件已被移动或删除）</span>
+                  <span className="text-[9px] text-zy-text-dim">重新生成或从产物面板找回</span>
+                </div>
+              ) : (
+                <img src={imgUrl} alt={title} className="w-full h-full object-contain" draggable={false} />
+              )
             ) : (
               <div className={`flex h-full min-h-[140px] flex-col items-center justify-center gap-1 ${t.faint}`}>
                 <ImageIcon className="w-10 h-10" />
@@ -1133,14 +1287,27 @@ export function CanvasNodeView({ id, data, type, selected, dragging }: NodeProps
             {imageOutputs.length > 1 && (
               <>
                 <button
-                  onClick={(e) => { e.stopPropagation(); ctx?.onChange(id, { selectedImageIndex: Math.max(0, selectedImageIndex - 1) }) }}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    // 显示=发送（2026-11-06 用户定稿）：切历史条目时同步 outputUrl/image
+                    // ——下游上传/上游缩略图取的都是 outputUrl，必须与展示一致
+                    const idx = Math.max(0, selectedImageIndex - 1)
+                    const m = imageOutputs[idx]
+                    ctx?.onChange(id, m ? { selectedImageIndex: idx, outputUrl: m.url, image: m } : { selectedImageIndex: idx })
+                  }}
                   disabled={selectedImageIndex <= 0}
                   className="absolute left-1 top-1/2 -translate-y-1/2 flex items-center justify-center w-6 h-6 rounded-full bg-black/60 text-white/80 hover:bg-black/80 disabled:opacity-30 disabled:cursor-not-allowed"
                 >
                   <ChevronLeft className="w-3.5 h-3.5" />
                 </button>
                 <button
-                  onClick={(e) => { e.stopPropagation(); ctx?.onChange(id, { selectedImageIndex: Math.min(imageOutputs.length - 1, selectedImageIndex + 1) }) }}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    // 显示=发送：同上，右切同步
+                    const idx = Math.min(imageOutputs.length - 1, selectedImageIndex + 1)
+                    const m = imageOutputs[idx]
+                    ctx?.onChange(id, m ? { selectedImageIndex: idx, outputUrl: m.url, image: m } : { selectedImageIndex: idx })
+                  }}
                   disabled={selectedImageIndex >= imageOutputs.length - 1}
                   className="absolute right-1 top-1/2 -translate-y-1/2 flex items-center justify-center w-6 h-6 rounded-full bg-black/60 text-white/80 hover:bg-black/80 disabled:opacity-30 disabled:cursor-not-allowed"
                 >
@@ -1149,56 +1316,31 @@ export function CanvasNodeView({ id, data, type, selected, dragging }: NodeProps
                 <span className="absolute bottom-1 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded-full bg-black/70 text-[10px] text-white/70 tabular-nums">
                   {selectedImageIndex + 1}/{imageOutputs.length}
                 </span>
+                <MediaHistoryDeleteButton id={id} kind="image" index={selectedImageIndex} />
               </>
             )}
           </div>
         )}
 
-        {/* P0-2：变体网格（对标 Midjourney 2×2），本批次多变体缩略图，点击 V1/V2/V3/V4 切换主图 */}
-        {canvasType === 'image' && batchUrls.length > 1 && (
-          <div className="space-y-1.5 pt-0.5">
-            <div className="grid grid-cols-2 gap-1.5">
-              {batchUrls.map((u, i) => {
-                const absIdx = batchStart + i
-                const isActive = absIdx === selectedImageIndex
-                return (
-                  <button
-                key={i}
-                onClick={(e) => { e.stopPropagation(); ctx?.onChange(id, { selectedImageIndex: absIdx }) }}
-                className={`relative overflow-hidden rounded-md border transition-all ${
-                  t.board
-                    ? isActive
-                      ? 'border-zy-accent ring-1 ring-zy-accent/40'
-                      : 'border-zy-border hover:border-zy-accent/50'
-                    : isActive
-                      ? 'border-white/80 ring-1 ring-white/40'
-                      : 'border-white/10 hover:border-white/40'
-                }`}
-                style={{ aspectRatio: normAR((data.aspectRatio as string) || '1:1', '1 / 1') }}
-              >
-                    <img src={u} alt={`变体 ${i + 1}`} className="w-full h-full object-contain" />
-                    <span className="absolute bottom-0.5 left-0.5 px-1 rounded bg-black/70 text-[8px] font-medium text-white/80 tabular-nums">V{i + 1}</span>
-                  </button>
-                )
-              })}
-            </div>
-            <button
-              onClick={(e) => { e.stopPropagation(); ctx?.onExecuteNode(id) }}
-              disabled={ctx?.executingNodeIds.has(id) ?? false}
-              className={`flex w-full items-center justify-center gap-1 rounded-md border py-1 text-[10px] transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${t.btnGhost}`}
-            >
-              <RefreshCw className="w-3 h-3" />
-              重新生成
-            </button>
-          </div>
-        )}
+        {/* 变体网格已删（2026-11-06 用户定稿）：候选全部进历史轮播（左右箭头翻看），
+            节点只展示选中的那一张（默认最新）——显示=发送：下游上传的就是这张。
+            重新生成入口统一走头部按钮（FR-1.5 内联按钮已放开多变体条件） */}
 
         {/* video 预览区（支持历史轮播）。容器比例跟随节点 aspectRatio（默认 16:9），
             object-contain 完整显示——9:16 竖屏视频不再被横幅容器裁掉上下 */}
         {canvasType === 'video' && (
           <div className={`relative overflow-hidden rounded-xl border bg-black/40 ${t.board ? 'border-zy-border/60' : 'border-white/8'}`} style={{ aspectRatio: normAR((data.aspectRatio as string) || '16:9') }}>
             {vidUrl ? (
-              <video src={vidUrl} className="w-full h-full object-contain" controls />
+              previewMissing ? (
+                /* §6.3 失效占位：不自动清 url（文件可能被移回来） */
+                <div className="flex h-full min-h-[100px] flex-col items-center justify-center gap-1 text-amber-400/80">
+                  <Video className="w-8 h-8" />
+                  <span className="text-[10px]">产物丢失（文件已被移动或删除）</span>
+                  <span className="text-[9px] text-zy-text-dim">重新生成或从产物面板找回</span>
+                </div>
+              ) : (
+                <video src={vidUrl} className="w-full h-full object-contain" controls />
+              )
             ) : (
               <div className={`flex h-full min-h-[100px] items-center justify-center ${t.faint}`}>
                 <Video className="w-10 h-10" />
@@ -1223,6 +1365,7 @@ export function CanvasNodeView({ id, data, type, selected, dragging }: NodeProps
                 <span className="absolute bottom-1 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded-full bg-black/70 text-[10px] text-white/70 tabular-nums pointer-events-none">
                   {selectedVideoIndex + 1}/{videoHistory.length}
                 </span>
+                <MediaHistoryDeleteButton id={id} kind="video" index={selectedVideoIndex} />
               </>
             )}
           </div>
@@ -1271,9 +1414,8 @@ export function CanvasNodeView({ id, data, type, selected, dragging }: NodeProps
           </Tooltip>
         )}
         <span className="flex-1" />
-        {/* FR-1.5：内联重新生成（所有非 note 节点，成功/失败后可重新执行；
-            变体网格自带重生成按钮时不重复显示） */}
-        {!isNote && (status === 'success' || status === 'error') && !(canvasType === 'image' && batchUrls.length > 1) && (
+        {/* FR-1.5：内联重新生成（所有非 note 节点，成功/失败后可重新执行） */}
+        {!isNote && (status === 'success' || status === 'error') && (
           <Tooltip label="重新执行此节点（含上游依赖）">
             <button
               onClick={(e) => { e.stopPropagation(); ctx?.onExecuteNode(id) }}
@@ -1295,12 +1437,13 @@ export function CanvasNodeView({ id, data, type, selected, dragging }: NodeProps
       )}
 
       {/* 输出手柄（右侧）
-       * image/video 节点：7 个命名 source handle（上下文/角色/风格/场景/道具/参考/连续性锚定），
-       * 从对应 handle 拉线即声明该边类型。R71：video 节点补齐 continuity 手柄——
-       * 尾帧链（上段尾帧作下段首帧）依赖「连续性锚定」边（黄色）
-       * 其他节点：单一 source handle（语义为上下文注入，兼容旧画板） */}
+       * 2026-11-06 用户定稿：全部语义手柄常驻显示（原 style/scene/prop/reference
+       * 为 hover/选中才展开——用户反馈"不要悬停展示"）。拖线语义由手柄决定，
+       * 无选择步骤。非媒体节点：单一 source handle（语义为上下文注入，兼容旧画板） */}
       {canvasType === 'image' || canvasType === 'video' ? (
-        CANVAS_SOURCE_HANDLES.map((h, i) => (
+        CANVAS_SOURCE_HANDLES
+          .filter((h) => !h.videoOnly || canvasType === 'video')
+          .map((h, i) => (
           <Handle
             key={h.id}
             type="source"
@@ -1308,7 +1451,7 @@ export function CanvasNodeView({ id, data, type, selected, dragging }: NodeProps
             id={h.id}
             title={h.label}
             style={{ top: `${28 + i * 16}px`, background: h.color }}
-            className={`wf-handle-hit !w-2 !h-2 !border-2 ${t.board ? '!border-zy-bg-elev' : '!border-white/25'}`}
+            className={`wf-handle-hit wf-handle-named !w-2 !h-2 !border-2 ${t.board ? '!border-zy-bg-elev' : '!border-white/25'}`}
           />
         ))
       ) : (

@@ -14,7 +14,9 @@ import { create } from 'zustand'
 import type { Node, Edge } from '@xyflow/react'
 import type { CanvasNodeType, CanvasNodeMedia, CanvasEdgeType } from '@/lib/canvas/types'
 import { canvasBridge, type CanvasApi, type CanvasExecuteResult } from '@/lib/canvasBridge'
+import { cancelCanvasNode } from '@/lib/canvas/localExecutor'
 import { useBoardStore } from '@/store/useBoardStore'
+import { useDialogStore } from '@/store/useDialogStore'
 import { useAppStore } from '@/store/useAppStore'
 import { useAuthStore } from '@/store/useAuthStore'
 import { useSettingsStore } from '@/store/useSettingsStore'
@@ -42,6 +44,11 @@ const NODE_TYPE_TO_MODEL_TYPE: Record<CanvasNodeType, string> = {
 let execSeq = 0
 const activeAborts = new Map<number, AbortController>()
 
+/** G（2026-11-04）：最近一批 AI 新增节点 id 集（addNodes/addNode/applyTemplate 写入）。
+ *  autoLayout('recent') 只重排这批节点——AI 追加创作不破坏用户既有布局。
+ *  内存态不落盘；每批整体替换（不跨批累积），跨轮合并整理应传 scope:'all' */
+const lastBatchIds = new Set<string>()
+
 /** AI 传入 modelId 的清洗（与 CanvasEditor 同规则）：只保留纯数字 id，非数字丢弃 */
 function sanitizeModelId(data?: Record<string, unknown>): { data?: Record<string, unknown>; valid: boolean } {
   const raw = data?.modelId
@@ -58,6 +65,15 @@ interface FlowExecStore {
   executing: boolean
   executingNodeIds: string[]
   uploadingNodeIds: string[]
+  /** 最近一次执行的节点 ID 集合（2026-11-06 任务栏工作流队列用）：runGraph 开始时
+   *  写入（并集合并——并发流叠加），finally 不清——执行完保留终态可查，下次执行
+   *  覆盖。节点实时状态不在此重复存（boardStore 已有，SSE 驱动刷新）。 */
+  lastRunIds: string[]
+  /** 清空执行队列显示（任务栏摘要卡「清除」按钮）——纯显示层，不影响节点状态 */
+  clearLastRun: () => void
+  /** 取消单个运行中的节点（队列条目停止按钮）——中断云端调用，节点标 error
+   *  「已中止」，下游依赖自动跳过。未在执行中返回 false */
+  cancelNode: (nodeId: string) => boolean
 
   /* ── 执行 ── */
   /** 执行画板上全部可执行 wf 节点（note 除外） */
@@ -81,7 +97,7 @@ interface FlowExecStore {
   /** 构建画板级 CanvasApi（CanvasWorkbench 挂载即注册，永远 ready） */
   createBridgeApi: () => CanvasApi
   /** 一键整理画板全部 wf 节点为拓扑分层布局（canvas_auto_layout 工具入口） */
-  autoLayoutGraph: () => boolean
+  autoLayoutGraph: (scope?: 'all' | 'recent') => number
 }
 
 export const useFlowGraphStore = create<FlowExecStore>((set, get) => {
@@ -185,8 +201,12 @@ export const useFlowGraphStore = create<FlowExecStore>((set, get) => {
         const prev = (data.imageOutputs as CanvasNodeMedia[] | undefined) ?? []
         const newMedia: CanvasNodeMedia[] = outputUrls.map((u) => ({ url: u, source: 'generated' }))
         patch.imageOutputs = [...prev, ...newMedia]
-        patch.selectedImageIndex = prev.length
-        patch.image = newMedia[0]
+        // 显示=发送（2026-11-06 用户定稿）：选中指向本批次最新一张（批次末尾），
+        // 且 outputUrl/image 同步为该张——节点展示哪张，下游上传哪张
+        patch.selectedImageIndex = prev.length + newMedia.length - 1
+        const latest = newMedia[newMedia.length - 1]
+        patch.outputUrl = latest.url
+        patch.image = latest
       }
       if (n.data.nodeType === 'video' && outputUrl) {
         const prev = (data.videoHistory as CanvasNodeMedia[] | undefined) ?? []
@@ -289,6 +309,7 @@ export const useFlowGraphStore = create<FlowExecStore>((set, get) => {
     set((s) => ({
       executing: true,
       executingNodeIds: [...new Set([...s.executingNodeIds, ...nodeIdsToRun])],
+      lastRunIds: [...new Set([...s.lastRunIds, ...nodeIdsToRun])],
     }))
 
     // 自定义子模型直连已退役（2026-11-03）：生成节点恒用后台 ModelConfig，
@@ -417,6 +438,11 @@ export const useFlowGraphStore = create<FlowExecStore>((set, get) => {
     executing: false,
     executingNodeIds: [],
     uploadingNodeIds: [],
+    lastRunIds: [],
+
+    clearLastRun: () => set({ lastRunIds: [] }),
+
+    cancelNode: (nodeId) => cancelCanvasNode(nodeId),
 
     cancelExec: () => {
       // P2-5：abort 全部活跃流。fetch 立抛 AbortError → runGraph 的 catch 分支
@@ -473,12 +499,25 @@ export const useFlowGraphStore = create<FlowExecStore>((set, get) => {
           && n.data.status !== 'success'
           && !n.data.outputUrl)
       if (pendingUpstream.length > 0) {
+        // 2026-11-06 用户定稿：拦截 → 二次确认弹窗 → 确认后未完成上游并入执行集
+        //（自动按拓扑顺序跑完上游再跑目标节点；已产出上游复用不重跑）。
+        // 人工点击与 AI（canvas_execute_node）共用本路径：弹窗全局渲染，用户
+        // 确认即连带执行；取消则返回 cancelled（AI 收到后自然转述给用户）。
         const names = pendingUpstream.map((n) => n.data.title || '未命名').slice(0, 3).join('、')
-        return {
-          // P2-7：上游未完成是独立原因——AI 应先执行/等待上游，而非去改模型
-          ok: false as const, reason: 'upstream_pending' as const,
-          message: `上游「${names}」等 ${pendingUpstream.length} 个参考节点还没生成完成，请先执行/等待上游（保证参考注入与角色一致）`,
+        const confirmMsg = `上游「${names}」等 ${pendingUpstream.length} 个参考节点还没生成完成。确认后将连带执行这 ${pendingUpstream.length} 个上游节点，再执行本节点「${targetNode.data.title || '未命名'}」——共 ${pendingUpstream.length + 1} 个节点，按依赖顺序自动排队运行（已完成的自动跳过）。`
+        const confirmed = await useDialogStore.getState().askConfirm({
+          title: '连带执行上游依赖？',
+          message: confirmMsg,
+        })
+        if (!confirmed) {
+          return { ok: false as const, reason: 'cancelled' as const, message: '已取消执行' }
         }
+        // 未完成上游并入 runSet：目标 + 未完成参考上游。边必须传全量闭包
+        //（subEdges）——pending 上游自己的上游若已有产出，预填充后靠边解析
+        // 注入输入；已产出节点不在 runSet → 预填充复用，不重跑不花钱
+        const extraIds = new Set<string>([nodeId])
+        for (const n of pendingUpstream) extraIds.add(n.id)
+        return runGraph(subNodes, subEdges, [...extraIds])
       }
       return runGraph(subNodes, subEdges, [nodeId])
     },
@@ -508,7 +547,11 @@ export const useFlowGraphStore = create<FlowExecStore>((set, get) => {
           bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK))
         }
         const ext = (file.name.split('.').pop() || 'png').toLowerCase().replace(/[^a-z0-9]/g, '') || 'png'
-        const rel = `design/assets/upload_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}.${ext}`
+        // 语义化命名（2026-11-04 方案 §1.1）：保留用户上传的原文件名（去非法字符，
+        // 截断 40 字符）——产物面板/资源管理器里能认出是哪个上传；时间戳尾缀防重名覆盖
+        const rawStem = (file.name.split('.').slice(0, -1).join('.') || 'upload')
+          .replace(/[\\/:*?"<>|]/g, '-').replace(/[\u{1F000}-\u{1FFFF}]/gu, '').slice(0, 40) || 'upload'
+        const rel = `design/assets/${rawStem}_${Date.now().toString(36)}.${ext}`
         const desktopAPI = (window as unknown as { desktopAPI?: { writeFileBase64: (root: string, rel: string, b64: string) => Promise<unknown> } }).desktopAPI
         if (!desktopAPI?.writeFileBase64) {
           throw new Error('当前环境不支持本地文件写入（desktopAPI 未注入，网页版请使用桌面版）')
@@ -545,20 +588,29 @@ export const useFlowGraphStore = create<FlowExecStore>((set, get) => {
       )
     },
 
-    resetExec: () => set({ executing: false, executingNodeIds: [], uploadingNodeIds: [] }),
+    resetExec: () => set({ executing: false, executingNodeIds: [], uploadingNodeIds: [], lastRunIds: [] }),
 
-    autoLayoutGraph: () => {
-      // 一键整理：把画板上全部 wf 节点按当前连线关系重排为拓扑分层布局。
-      // canvas_add_node 逐个添加的节点默认落在网格递进位置，AI 建完图（连线完成后）
-      // 调 canvas_auto_layout 工具触发此方法整理；同层内保持现有 y 序（用户空间感）。
+    autoLayoutGraph: (scope: 'all' | 'recent' = 'all') => {
+      // 一键整理：把画板 wf 节点按当前连线关系重排为拓扑分层布局。
+      // G（2026-11-04）作用域：'all' 全图（旧行为）；'recent' 只重排 lastBatchIds
+      // 记录的最近一批 AI 新增节点，以该子图当前包围盒左上为锚点平移回原位——
+      // 用户手动微调过的旧节点坐标零变化。返回影响节点数（0=无可布局节点）。
       const bs = useBoardStore.getState()
-      const wfNodes = bs.nodes.filter((n) => n.type === 'wf')
-      if (wfNodes.length === 0) return false
-      const c = viewCenter()
+      let wfNodes = bs.nodes.filter((n) => n.type === 'wf')
+      if (scope === 'recent') {
+        wfNodes = wfNodes.filter((n) => lastBatchIds.has(n.id))
+        if (wfNodes.length === 0) return 0
+      }
+      if (wfNodes.length === 0) return 0
+      const anchor = {
+        x: Math.min(...wfNodes.map((n) => n.position.x)),
+        y: Math.min(...wfNodes.map((n) => n.position.y)),
+      }
+      const c = scope === 'recent' ? { x: anchor.x + 170, y: anchor.y + 110 } : viewCenter()
       const laid = layoutExistingNodes(wfNodes, bs.edges, { x: c.x - 170, y: c.y - 110 })
       // layout 返回泛型 Node[]；这里仅改 position，原对象结构未变，安全回写 BoardNode[]
       useBoardStore.setState({ nodes: [...bs.nodes.filter((n) => n.type !== 'wf'), ...(laid as typeof wfNodes)] })
-      return true
+      return wfNodes.length
     },
 
     ensureNodeModel: (nodeId) => {
@@ -592,7 +644,11 @@ export const useFlowGraphStore = create<FlowExecStore>((set, get) => {
           wfType: type,
           wfData: sanitized,
         })
-        if (id) get().ensureNodeModel(id)
+        if (id) {
+          get().ensureNodeModel(id)
+          lastBatchIds.clear()
+          lastBatchIds.add(id)
+        }
         return id
       },
       addNodes: (batchNodes, autoLayout = true) => {
@@ -603,25 +659,34 @@ export const useFlowGraphStore = create<FlowExecStore>((set, get) => {
         // note 单独一列；同列纵向排列。AI 铺板顺序即视觉上下游（左→右），
         // 连线完成后 auto_layout 会再按真实拓扑精排。
         const typeCol: Record<string, number> = { text: 0, image: 1, video: 2, stitch: 3, note: 4, audio: 1 }
+        // I（2026-11-04）行高动态两档（替代固定 420px）：video 含 prompt+16:9 预览
+        // 实际高 400-550px（420 会重叠）、image 定妆 ~250px（420 间距浪费）。
+        // 取值依据见方案 §10-8：节点样式改动时需同步此耦合
+        const ROW_H_TALL = 520
+        const ROW_H_SHORT = 280
+        const isTallRow = (t: string) => t === 'video' || t === 'audio' || t === 'stitch'
         const ids: string[] = []
+        lastBatchIds.clear()
         if (autoLayout) {
           const colCount = Math.max(
             1,
             new Set(batchNodes.map((bn) => typeCol[bn.type] ?? 1)).size,
           )
+          // 各列 y 累计偏移（同列按节点实际行高两档累加，消除重叠/浪费）
+          const colY = new Map<number, number>()
           batchNodes.forEach((bn) => {
             const { data: sanitized } = sanitizeModelId(bn.data)
             const col = typeCol[bn.type] ?? 1
-            const idxInCol = batchNodes.filter(
-              (x, j) => j < batchNodes.indexOf(bn) && (typeCol[x.type] ?? 1) === col,
-            ).length
+            const yOff = colY.get(col) ?? 0
             const pos = bn.position ?? {
               x: c.x - (colCount * 360) / 2 + col * 360,
-              y: c.y - 120 + idxInCol * 420,
+              y: c.y - 120 + yOff,
             }
+            colY.set(col, yOff + (isTallRow(bn.type) ? ROW_H_TALL : ROW_H_SHORT))
             const id = bs.addNode('wf', pos, { wfType: bn.type, wfData: sanitized })
             if (id) {
               ids.push(id)
+              lastBatchIds.add(id)
               get().ensureNodeModel(id)
             }
           })
@@ -633,6 +698,7 @@ export const useFlowGraphStore = create<FlowExecStore>((set, get) => {
           const id = bs.addNode('wf', pos, { wfType: bn.type, wfData: sanitized })
           if (id) {
             ids.push(id)
+            lastBatchIds.add(id)
             get().ensureNodeModel(id)
           }
         })
@@ -650,18 +716,43 @@ export const useFlowGraphStore = create<FlowExecStore>((set, get) => {
       deleteNode: (nodeId) => {
         const hit = useBoardStore.getState().nodes.some((n) => n.id === nodeId)
         if (!hit) return false
-        useBoardStore.getState().deleteNode(nodeId)
+        // A4/U2（2026-11-04）：走 deleteNodesWithUndo——画板出「撤销」toast，
+        // AI 误删可一键恢复（与手动删除同款交互）
+        void useBoardStore.getState().deleteNodesWithUndo([nodeId])
         return true
       },
       connect: (sourceId, targetId, sourceHandle, targetHandle, edgeType, weight) => {
         return useBoardStore.getState().connectNodes(sourceId, targetId, sourceHandle, targetHandle, edgeType, weight)
       },
+      updateEdgeData: (id, patch) => {
+        return useBoardStore.getState().updateEdgeData(id, patch)
+      },
+      removeEdge: (id) => {
+        useBoardStore.getState().removeEdge(id)
+      },
+      executeNode: (nodeId) => get().executeNode(nodeId),
       execute: () => get().executeGraph(),
-      autoLayout: () => get().autoLayoutGraph(),
-      applyTemplate: (graph) => {
+      autoLayout: (scope = 'all' as const) => get().autoLayoutGraph(scope),
+      applyTemplate: (graph, confirmClear) => {
         const bs = useBoardStore.getState()
+        // H（2026-11-04）运行时防线：apply_template 是替换语义（清空全部 wf 节点），
+        // 与 append 写入的 E_APPEND_ON_WRITTEN 同构的破坏性写入确认——此前仅靠
+        // 提示词软约束，AI 一次理解偏差 = 用户画板被清空。画板已有 wf 节点且
+        // 未传 confirm_clear 时拦截（列明将被清除的节点数与标题前 3 个），
+        // 空画板直接放行零摩擦。
+        const existingWf = bs.nodes.filter((n) => n.type === 'wf')
+        if (existingWf.length > 0 && confirmClear !== true) {
+          return {
+            error: 'E_APPLY_WILL_CLEAR' as const,
+            node_count: existingWf.length,
+            titles: existingWf
+              .map((n) => String((n.data as { title?: string } | undefined)?.title ?? n.id))
+              .slice(0, 3),
+          }
+        }
         // 替换语义：清空现有全部 wf 节点与边，再铺模板（文件节点不受影响）
         bs.clearWfGraph()
+        lastBatchIds.clear()
         const c = viewCenter()
         const idMap = new Map<string, string>()
         // 拓扑分层布局（共用算法，见 lib/canvas/layout.ts）：资产定妆图（入度0）一列在左，
@@ -673,6 +764,7 @@ export const useFlowGraphStore = create<FlowExecStore>((set, get) => {
           const id = bs.addNode('wf', pos, { wfType: n.type as CanvasNodeType, wfData: sanitized })
           if (id) {
             idMap.set(n.id, id)
+            lastBatchIds.add(id)
             get().ensureNodeModel(id)
           }
         })

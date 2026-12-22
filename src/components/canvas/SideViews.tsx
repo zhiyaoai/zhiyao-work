@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import {
   Plus, Trash2, Loader2, CheckCircle2, XCircle, Brain, Circle, CircleDot, FileText,
   Pin, PinOff, Pencil, RefreshCw, Eraser, Coins, Gauge, Globe, Square, RotateCw, History, SquareTerminal,
+  Image as ImageIcon, Clapperboard, Music, Film,
 } from 'lucide-react'
 import { useAIStore } from '@/store/useAIStore'
 import { useSettingsStore } from '@/store/useSettingsStore'
@@ -10,6 +11,7 @@ import { useBoardStore } from '@/store/useBoardStore'
 import { useSessionStore } from '@/store/useSessionStore'
 import { useCommandOutputStore } from '@/store/useCommandOutputStore'
 import { useAppStore } from '@/store/useAppStore'
+import { useFlowGraphStore } from '@/store/useFlowGraphStore'
 import type { ChatMessage } from '@/types'
 import { canvasToast } from './toast'
 import { API_BASE_URL } from '@/config/app'
@@ -104,6 +106,195 @@ export function TasksView() {
       <p className="px-1 pt-0.5 text-[10px] leading-relaxed text-zy-text-dim">
         任务由 AI 通过 todo 工具自动维护，与画板节点双向关联
       </p>
+    </div>
+  )
+}
+
+/* ──────────────────────────────────────────────── */
+
+/**
+ * 工作流执行队列（2026-11-06，任务栏第三区——插在 AI 任务与运行会话之间：
+ * 画板生成本质也是"正在跑的任务"）
+ * - 数据 = useFlowGraphStore.lastRunIds（runGraph 开始写入，并集合并）join
+ *   boardStore 节点实时状态（SSE 驱动刷新，不重复存状态）
+ * - P0 终态生命周期（2026-11-06 二轮）：执行中全量展开（进度/层号/停止按钮）；
+ *   全部结束后折叠为摘要卡——成功条目收进摘要，**失败条目保留展开**（失败是
+ *   待处理债务），带「清除」（清空 lastRunIds）与「重跑失败」（对失败节点
+ *   executeNode）操作；新执行开始自动重新展开
+ * - P1 单点取消：运行中条目 hover 出停止按钮（cancelNode → 独立 signal 中断
+ *   云端调用 → 节点标 error「已中止」→ 下游依赖自动跳过）
+ * - 明确不做：队列重排（拓扑分层顺序由图结构决定）、持久化（运行时态刷新即失）、
+ *   执行历史列表（最近一次即可）、排队任务移除（要跑什么由图决定——删节点/
+ *   断线比"从队列剔除"更直觉，且未启动层的剔除需要引擎逐层消费改造，不值）
+ */
+export function WorkflowQueueView() {
+  const lastRunIds = useFlowGraphStore((s) => s.lastRunIds)
+  const executing = useFlowGraphStore((s) => s.executing)
+  const clearLastRun = useFlowGraphStore((s) => s.clearLastRun)
+  const cancelNode = useFlowGraphStore((s) => s.cancelNode)
+  const executeNode = useFlowGraphStore((s) => s.executeNode)
+  const nodes = useBoardStore((s) => s.nodes)
+  const revealNode = useBoardStore((s) => s.revealNode)
+  const [rerunning, setRerunning] = useState(false)
+  /** 摘要卡手动展开态（执行中恒展开不受此控；清除/新执行后复位） */
+  const [expanded, setExpanded] = useState(false)
+
+  const queue = lastRunIds
+    .map((id) => nodes.find((n) => n.id === id && n.type === 'wf'))
+    .filter((n): n is NonNullable<typeof n> => !!n)
+    .map((n) => {
+      const d = n.data as Record<string, unknown>
+      return {
+        id: n.id,
+        title: String(d.title ?? n.id),
+        nodeType: String(d.nodeType ?? 'text'),
+        status: String(d.status ?? 'idle'),
+        progress: typeof d.progress === 'number' ? d.progress : undefined,
+        layer: typeof d.layer === 'number' ? d.layer : undefined,
+        errorMessage: typeof d.errorMessage === 'string' ? d.errorMessage : undefined,
+      }
+    })
+
+  if (queue.length === 0) return null
+
+  const okCount = queue.filter((q) => q.status === 'success').length
+  const failCount = queue.filter((q) => q.status === 'error').length
+  const running = queue.some((q) => q.status === 'running' || q.status === 'pending' || q.status === 'queued')
+  const showList = executing || running || expanded || failCount > 0
+
+  const typeIcon = (t: string) =>
+    t === 'image' ? <ImageIcon className="h-3.5 w-3.5 shrink-0 text-zy-text-dim" />
+    : t === 'video' ? <Clapperboard className="h-3.5 w-3.5 shrink-0 text-zy-text-dim" />
+    : t === 'audio' ? <Music className="h-3.5 w-3.5 shrink-0 text-zy-text-dim" />
+    : t === 'stitch' ? <Film className="h-3.5 w-3.5 shrink-0 text-zy-text-dim" />
+    : <FileText className="h-3.5 w-3.5 shrink-0 text-zy-text-dim" />
+
+  /** 重跑全部失败节点（逐个 executeNode——引擎自动带上游闭包，已成功的上游复用不重跑） */
+  const handleRerunFailed = async () => {
+    const failedIds = queue.filter((q) => q.status === 'error').map((q) => q.id)
+    if (failedIds.length === 0) return
+    setRerunning(true)
+    try {
+      // 串行触发（并发触发多个流会争用执行态；失败节点多为同层可并行，
+      // 但 executeNode 内部 runGraph 各自独立，串行发起即可——引擎层内并行）
+      for (const id of failedIds) {
+        await executeNode(id)
+      }
+    } finally {
+      setRerunning(false)
+    }
+  }
+
+  return (
+    <div className="rounded-md border border-zy-border-soft bg-zy-bg-elev/40 p-2">
+      <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-zy-text-dim">
+        <Clapperboard className="h-3 w-3" />
+        工作流执行
+        {running && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-zy-green" />}
+        <span className="flex-1" />
+        <span className="normal-case tabular-nums">
+          {running || executing ? `${okCount + failCount}/${queue.length} 完成` : `上次：${okCount} 成功${failCount > 0 ? ` / ${failCount} 失败` : ''}`}
+        </span>
+        {/* 终态操作组：展开/收起 + 清除 */}
+        {!running && !executing && (
+          <>
+            {okCount > 0 && (
+              <Tooltip label={expanded ? '收起明细' : '展开全部明细'}>
+                <button
+                  onClick={() => setExpanded((v) => !v)}
+                  className="flex h-4 w-4 items-center justify-center rounded text-zy-text-dim transition-colors hover:bg-zy-bg hover:text-zy-text"
+                  aria-label={expanded ? '收起明细' : '展开全部明细'}
+                >
+                  <RotateCw className={`h-2.5 w-2.5 transition-transform ${expanded ? 'rotate-180' : ''}`} />
+                </button>
+              </Tooltip>
+            )}
+            <Tooltip label="清除执行记录">
+              <button
+                onClick={() => {
+                  setExpanded(false)
+                  clearLastRun()
+                }}
+                className="flex h-4 w-4 items-center justify-center rounded text-zy-text-dim transition-colors hover:bg-zy-bg hover:text-zy-danger"
+                aria-label="清除执行记录"
+              >
+                <Eraser className="h-2.5 w-2.5" />
+              </button>
+            </Tooltip>
+          </>
+        )}
+      </div>
+
+      {showList && (
+        <div className="mt-1 flex max-h-56 flex-col gap-px overflow-y-auto thin-scrollbar">
+          {queue.map((q) => {
+            const isRunning = q.status === 'running'
+            const isQueued = q.status === 'pending' || q.status === 'queued'
+            const isError = q.status === 'error'
+            const isDone = q.status === 'success'
+            return (
+              <Tooltip
+                key={q.id}
+                label={`${q.title} · 点击定位画板节点${q.errorMessage ? ` · ${q.errorMessage}` : ''}`}
+                className="w-full"
+              >
+                <div className="group/q flex w-full items-center gap-1.5 rounded px-1 py-[3px] text-[11px] leading-none text-zy-text-soft transition-colors hover:bg-zy-bg-elev">
+                  <button
+                    onClick={() => revealNode(q.id)}
+                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left transition-colors hover:text-zy-text"
+                  >
+                    {typeIcon(q.nodeType)}
+                    <span className="min-w-0 flex-1 truncate">{q.title}</span>
+                    {isRunning && (
+                      <span className="flex shrink-0 items-center gap-0.5 text-zy-accent">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        <span className="tabular-nums">{q.progress !== undefined ? `${q.progress}%` : ''}</span>
+                      </span>
+                    )}
+                    {isQueued && (
+                      <span className="shrink-0 rounded bg-zy-bg-soft px-1 text-[9px] text-zy-text-dim">
+                        排队{q.layer !== undefined ? ` L${q.layer}` : ''}
+                      </span>
+                    )}
+                    {isDone && <CheckCircle2 className="h-3 w-3 shrink-0 text-zy-green" />}
+                    {isError && <XCircle className="h-3 w-3 shrink-0 text-zy-danger" />}
+                  </button>
+                  {/* P1 单点取消：运行中条目 hover 出停止按钮 */}
+                  {isRunning && (
+                    <Tooltip label="取消该节点（下游依赖将跳过）">
+                      <button
+                        onClick={() => cancelNode(q.id)}
+                        className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-zy-text-dim opacity-0 transition-all hover:bg-zy-bg hover:text-zy-danger group-hover/q:opacity-100"
+                        aria-label="取消该节点"
+                      >
+                        <Square className="h-2.5 w-2.5" fill="currentColor" />
+                      </button>
+                    </Tooltip>
+                  )}
+                </div>
+              </Tooltip>
+            )
+          })}
+        </div>
+      )}
+
+      {!running && !executing && failCount > 0 && (
+        <div className="mt-1 flex items-center gap-1.5 px-1">
+          <p className="min-w-0 flex-1 line-clamp-2 text-[10px] leading-relaxed text-zy-danger/90">
+            {failCount} 个节点执行失败——点击条目定位节点
+          </p>
+          <Tooltip label="重跑全部失败节点（已成功的上游复用不重跑）">
+            <button
+              onClick={() => void handleRerunFailed()}
+              disabled={rerunning}
+              className="flex h-5 shrink-0 items-center gap-1 rounded bg-zy-danger/10 px-1.5 text-[10px] font-medium text-zy-danger transition-opacity disabled:opacity-50"
+            >
+              {rerunning ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCw className="h-3 w-3" />}
+              重跑失败
+            </button>
+          </Tooltip>
+        </div>
+      )}
     </div>
   )
 }

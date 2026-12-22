@@ -326,7 +326,9 @@ async function fsWriteFile(
   }
   const fh = await dir.getFileHandle(parts[parts.length - 1], { create: true })
   const writable = await fh.createWritable()
-  await writable.write(content)
+  // P1 修复（2026-11-11）：.ps1/.bat/.cmd 写 UTF-8 BOM（PowerShell 5.1 无 BOM 按
+  // GBK 解码致中文脚本静默损坏），与 Electron fs:writeFile 同规则——双写路径行为一致
+  await writable.write(/\.(ps1|bat|cmd)$/i.test(path) ? '\ufeff' + content : content)
   await writable.close()
 }
 

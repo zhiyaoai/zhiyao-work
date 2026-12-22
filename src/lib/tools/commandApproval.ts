@@ -246,7 +246,11 @@ export function translateLinuxToWindows(cmd: string): string {
   result = result.replace(/(^|\s)touch(\s+)/gi, '$1New-Item -Type File$2')
 
   // ========== 环境变量：$NAME → $env:NAME（PowerShell 语法） ==========
-  result = result.replace(/(?<![\w\\])\$([A-Z_][A-Z0-9_]*)\b/g, (m, name) => {
+  // P1 修复（2026-11-11）：首字符类原为 [A-Z_]，下划线开头使 PowerShell 自动变量
+  // $_（管道对象）被捕获为 "_" → 改写成 $env:_.Name，Where-Object/ForEach-Object
+  // 脚本块全部失效。环境变量惯例全大写字母开头，收紧为 [A-Z] 即天然排除
+  // $_/$args/$input/$null 等自动变量（小写开头），映射语义不变
+  result = result.replace(/(?<![\w\\])\$([A-Z][A-Z0-9_]*)\b/g, (m, name) => {
     // 已知 Linux 环境变量 → Windows 等价
     const map: Record<string, string> = {
       HOME: 'USERPROFILE',

@@ -90,7 +90,23 @@ class LocalMcpConnection {
   }
 
   callTool(toolName: string, arguments_: Record<string, unknown>): Promise<unknown> {
-    return this.call('tools/call', { name: toolName, arguments: arguments_ }, 120_000)
+    return this.call('tools/call', { name: toolName, arguments: arguments_ }, 120_000).then((result) => {
+      // P0 修复（2026-11-11）：MCP 协议中工具执行失败由 result.isError=true 表达
+      // （非 JSON-RPC error 层）——此前全链路无一处读取，server 端失败（如 GitHub
+      // token 失效/上游网络不通）被当作成功结果上抛，渲染层再兜底成"成功但空"。
+      // 现在抛错透传 server 的错误文本，让调用方拿到明确失败
+      if (result && typeof result === 'object' && (result as { isError?: unknown }).isError === true) {
+        const content = (result as { content?: unknown }).content
+        const errText = Array.isArray(content)
+          ? content
+              .map((c) => (c && typeof c === 'object' && typeof (c as { text?: unknown }).text === 'string'
+                ? (c as { text: string }).text : ''))
+              .filter(Boolean).join('\n').slice(0, 500)
+          : ''
+        throw new Error(`MCP 工具执行失败（isError）: ${errText || 'server 未返回错误详情'}`)
+      }
+      return result
+    })
   }
 
   /** 池健康检查/刷新工具列表（复用连接，不重建） */

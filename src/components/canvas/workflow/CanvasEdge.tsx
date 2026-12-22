@@ -37,17 +37,35 @@ export const EDGE_META: Record<CanvasEdgeType, { label: string; short: string; c
 
 /** image/video 节点右侧的命名 source handle 列表（顺序决定垂直排列）。
  * 从对应 handle 拉出的连线即携带该 edgeType，onConnect 据 sourceHandle 推断。
+ *
+ * 2026-11-06 定稿：全部语义手柄常驻显示（原"展开手柄 hover/选中渐显"已按
+ * 用户反馈"不要悬停展示"移除，always 字段随之删除）。
  */
-export const CANVAS_SOURCE_HANDLES: { id: CanvasEdgeType; label: string; color: string }[] = [
-  { id: 'context', label: '上下文', color: EDGE_META.context.color },
+export interface CanvasSourceHandle {
+  id: CanvasEdgeType
+  label: string
+  color: string
+  /** 仅 video 节点显示 */
+  videoOnly?: boolean
+}
+
+export const CANVAS_SOURCE_HANDLES: CanvasSourceHandle[] = [
   { id: 'character', label: '角色参考', color: EDGE_META.character.color },
+  { id: 'continuity', label: '连续性锚定', color: EDGE_META.continuity.color },
+  { id: 'shot', label: '镜头顺序', color: EDGE_META.shot.color, videoOnly: true },
   { id: 'style', label: '风格参考', color: EDGE_META.style.color },
   { id: 'scene', label: '场景参考', color: EDGE_META.scene.color },
   { id: 'prop', label: '道具参考', color: EDGE_META.prop.color },
   { id: 'reference', label: '参考图', color: EDGE_META.reference.color },
-  { id: 'continuity', label: '连续性锚定', color: EDGE_META.continuity.color },
-  { id: 'shot', label: '镜头顺序', color: EDGE_META.shot.color },
 ]
+
+/** 手柄颜色查找（context 等已不在手柄列表中的类型从此取色，不依赖数组下标） */
+export const CONTEXT_EDGE_COLOR = EDGE_META.context.color
+
+/** 供颜色解析统一使用的查找函数：手柄列表优先，context 走常量回退 */
+export function handleColorOf(edgeType: string): string {
+  return CANVAS_SOURCE_HANDLES.find((h) => h.id === edgeType)?.color ?? CONTEXT_EDGE_COLOR
+}
 
 const ALL_EDGE_TYPES: CanvasEdgeType[] = ['context', 'character', 'style', 'scene', 'prop', 'reference', 'continuity', 'shot']
 
@@ -127,16 +145,20 @@ export function CanvasEdge({
         >
           <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: meta.color }} />
           <span>{edgeType === 'shot' ? `镜头序·${weight}` : `${meta.short}·${weight}`}</span>
-          <button
-            className="ml-0.5 text-zy-text-dim hover:text-zy-text"
-            onClick={(e) => {
-              e.stopPropagation()
-              setOpen((v) => !v)
-            }}
-            title="编辑边类型与权重"
-          >
-            <Settings2 className="w-3 h-3" />
-          </button>
+          {/* U4（2026-11-04）：齿轮仅 hover 边/选中时显示——常显时每条边一个
+              齿轮视觉噪音大（画板 20 边 = 20 个齿轮）；hover/选中才是编辑意图态 */}
+          {(hovered || selected || open) && (
+            <button
+              className="ml-0.5 text-zy-text-dim hover:text-zy-text"
+              onClick={(e) => {
+                e.stopPropagation()
+                setOpen((v) => !v)
+              }}
+              title="编辑边类型与权重"
+            >
+              <Settings2 className="w-3 h-3" />
+            </button>
+          )}
           {open && (
             <div
               className="absolute left-1/2 top-full z-50 mt-1 w-40 -translate-x-1/2 rounded-lg border border-zy-border bg-zy-bg-elev p-2 shadow-xl"

@@ -138,7 +138,7 @@
     -webkit-user-select: none !important;
   }
 
-  /* 手柄热区扩大（易用性 2026-09）：image/video 右侧 8 个语义手柄视觉仅 8px，
+  /* 手柄热区扩大（易用性 2026-09）：image/video 右侧语义手柄视觉仅 8px，
      精确点击困难。视觉不变，::before 伪元素把命中区扩到 22×22（外扩 7px），
      pointer-events 交给伪元素接管（本体不扩大不遮挡相邻手柄视觉） */
   .wf-handle-hit::before {
@@ -147,6 +147,9 @@
     inset: -7px;
     border-radius: 9999px;
   }
+
+  /* 手柄常驻（2026-11-06 用户定稿）：全部语义手柄恒显恒可点——原展开型
+     （style/scene/prop/reference 的 hover/选中渐显）已按用户反馈"不要悬停展示"移除 */
 
   /* 画板连线（易用性 2026-09）：默认实线变细 1.4px；悬停极光流动动效——
      用双描边实现：底层静态轨道（边色 45% 透明）+ 上层流动光束（strokeDasharray

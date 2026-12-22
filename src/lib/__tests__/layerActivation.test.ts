@@ -152,7 +152,8 @@ describe('resolveLayerActivation 状态机', () => {
 
   it('触发词表完整性：L2/L3/反向各表非空且互不包含对方核心词', () => {
     expect(CANVAS_STORY_TRIGGERS.length).toBeGreaterThanOrEqual(14)
-    expect(CANVAS_DIRECTOR_TRIGGERS.length).toBeGreaterThanOrEqual(8)
+    // 2026-11-05 删"导演式"触发词后为 7 个（导演式结构已随 L3 重构下线）
+    expect(CANVAS_DIRECTOR_TRIGGERS.length).toBeGreaterThanOrEqual(7)
     expect(CANVAS_LAYER_EXIT_TRIGGERS.length).toBe(8)
     // 反向词不与 L2/L3 正向词重合（同词双向命中会造成语义死锁）
     for (const exit of CANVAS_LAYER_EXIT_TRIGGERS) {

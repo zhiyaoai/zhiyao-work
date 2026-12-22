@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react'
-import { ChevronRight, Pencil, Trash2, FilePlus, FolderPlus, X as XIcon } from 'lucide-react'
+import { ChevronRight, Pencil, Trash2, FilePlus, FolderPlus, X as XIcon, Circle as CircleIcon } from 'lucide-react'
 import { useAppStore } from '@/store/useAppStore'
 import { useBoardStore, BOARD_FILE } from '@/store/useBoardStore'
 import { useDialogStore } from '@/store/useDialogStore'
@@ -7,9 +7,25 @@ import { TREE_ACTION_EVENT } from './BoardSidebar'
 import { getFileIcon } from '@/lib/fs'
 import { FileIcon } from '@/components/common/FileIcon'
 import { canvasToast } from './toast'
+import { findOrphanAssets, moveOrphansToTrash } from '@/lib/canvas/assetCleanup'
 import { kindForFile } from './kindMeta'
 import { Tooltip } from '@/components/Tooltip'
+import { NODE_TYPE_CN } from '@/lib/canvas/flowGrouping'
 import type { FileNode } from '@/types'
+
+/** 树中按相对路径找节点（'.' 返回根；找不到返回 null）。清理未引用产物用 */
+function findTreeNode(node: FileNode | null, path: string): FileNode | null {
+  if (!node) return null
+  if (path === '.') return node
+  const segs = path.split('/')
+  let cur: FileNode = node
+  for (const seg of segs) {
+    const hit = (cur.children ?? []).find((c) => c.name === seg && c.kind === 'dir')
+    if (!hit) return null
+    cur = hit
+  }
+  return cur
+}
 
 /** 收集树中全部文件相对路径（新文件检测用） */
 function collectFilePaths(node: FileNode, prefix: string, out: Set<string>): void {
@@ -51,6 +67,8 @@ export function ProjectTree() {
   const renameCancelledRef = useRef(false)
   const seenPathsRef = useRef<Set<string> | null>(null)
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  /** 树上现存文件全集（.zyflow 改名联动 effect 的映射基准，树 effect 写入） */
+  const treeAllPathsRef = useRef<Set<string> | null>(null)
 
   // 新文件检测：与上次可见集合 diff，新增者 flash（首帧只记录基线不闪）
   useEffect(() => {
@@ -60,6 +78,8 @@ export function ProjectTree() {
     const seen = seenPathsRef.current
     seenPathsRef.current = all
     if (seen === null) return
+    // 树上现存文件全集（.zyflow 改名联动用，见下方独立 effect）
+    treeAllPathsRef.current = all
     const fresh = new Set([...all].filter((p) => !seen.has(p)))
     if (fresh.size === 0) return
     setFlashPaths(fresh)
@@ -167,9 +187,12 @@ export function ProjectTree() {
     setCtxMenu(null)
     if (!target || !project) return
     const scope = target.isDir ? '目录及其全部内容' : '文件'
+    // .zyflow = 工作流组化身：删除即整组下板（2026-11-04 定稿），弹窗明示
+    const isZyflow = !target.isDir && target.name.toLowerCase().endsWith('.zyflow')
+    const boardNote = isZyflow ? '画板上该组的全部节点与连线将一并删除。' : ''
     const confirmed = await useDialogStore.getState().askConfirm({
       title: '删除',
-      message: `确定删除${scope}「${target.name}」？此操作不可恢复。`,
+      message: `确定删除${scope}「${target.name}」？此操作不可恢复。${boardNote}`,
       danger: true,
     })
     if (!confirmed) return
@@ -178,11 +201,50 @@ export function ProjectTree() {
       else await project.deleteFile(target.path)
       removeNodesByPath(target.path)
       await refreshTree()
-      canvasToast(`已删除 ${target.name} · 画板关联节点已移除`)
+      canvasToast(isZyflow ? `已删除 ${target.name} · 工作流组已从画板移除` : `已删除 ${target.name} · 画板关联节点已移除`)
     } catch (err) {
       canvasToast(`删除失败：${(err as Error).message}`, 'error')
     }
   }, [ctxMenu, project, removeNodesByPath, refreshTree])
+
+  /** 清理未引用产物（方案 §6.2，design/assets 目录右键菜单项）：
+   *  差集扫描（画板引用 ∪ 全部 .zyflow 引用）→ 确认弹窗 → 移入 design/.trash/。
+   *  粗粒度字符串扫描是特性不是缺陷——宁可漏清理不误删（产物是生成成本） */
+  const handleCleanOrphans = useCallback(async () => {
+    const target = ctxMenu
+    setCtxMenu(null)
+    if (!target || !project || project.mode !== 'electron') return
+    try {
+      // design/assets 文件列表（树中按路径定位；未展开目录 children 也在树数据内）
+      const assetsDir = findTreeNode(tree, 'design/assets')
+      const files = (assetsDir?.children ?? [])
+        .filter((c) => c.kind === 'file')
+        .map((c) => c.name)
+      if (files.length === 0) {
+        canvasToast('产物目录为空，无需清理')
+        return
+      }
+      const orphans = await findOrphanAssets(files, project, {
+        boardNodes: useBoardStore.getState().nodes,
+        tree,
+      })
+      if (orphans.length === 0) {
+        canvasToast('没有未引用的产物——全部文件正被画板或 .zyflow 引用')
+        return
+      }
+      const preview = orphans.slice(0, 10).map((o) => `· ${o.name}`).join('\n')
+      const confirmed = await useDialogStore.getState().askConfirm({
+        title: '清理未引用产物',
+        message: `发现 ${orphans.length} 个未被画板和任何 .zyflow 引用的产物文件，将移入 design/.trash/ 回收目录（可手动找回或清空）：\n${preview}${orphans.length > 10 ? `\n… 等共 ${orphans.length} 个` : ''}`,
+      })
+      if (!confirmed) return
+      const moved = await moveOrphansToTrash(orphans, project)
+      await refreshTree()
+      canvasToast(moved > 0 ? `已移入回收目录 ${moved} 个文件（design/.trash/）` : '没有可移入的文件', moved > 0 ? 'ok' : 'warn')
+    } catch (err) {
+      canvasToast(`清理失败：${(err as Error).message}`, 'error')
+    }
+  }, [ctxMenu, project, tree, refreshTree])
 
   /* ── 拖拽移动（2026-09）：文件/目录拖到目录行或树根空白处 → rename 跨目录移动。
    *  底层复用重命名链路（project.rename + migrateNodePath 画板节点联动），
@@ -191,6 +253,190 @@ export function ProjectTree() {
   const [dragSrc, setDragSrc] = useState<string | null>(null)
   /** 当前悬停的 drop 目标目录（'.' = 根） */
   const [dropTarget, setDropTarget] = useState<string | null>(null)
+
+  /* ── .zyflow 展开节点列表（2026-11-04 自动分组方案 §3.2）──
+   *  展开箭头点开 → 读文件 JSON 列出组内节点（只读）；点击节点画板 fitView 定位；
+   *  拖节点出组（drop 到组外目录/根）→ 二次确认断全部连线 → 独立成文件 */
+  /** 已展开节点列表的 .zyflow 路径集 */
+  const [flowExpanded, setFlowExpanded] = useState<Set<string>>(new Set())
+  /** 展开的节点列表数据（展开时读一次；板上 srcFlow 变化由下方 effect 同步） */
+  const [flowLists, setFlowLists] = useState<Map<string, Array<{ id: string; title: string; nodeType?: string }>>>(new Map())
+
+  /* .zyflow 改名联动（2026-11-04 自检 Bug3）：引擎改名 = 删旧文件 + 写新文件，
+   * 展开列表若挂在旧路径会指向不存在的文件（点击定位静默失败、箭头悬空）。
+   * 树刷新时把旧路径的展开态迁移到新文件（同目录唯一候选 = 改名映射）或收起
+   *（含纯删除场景：组被删后旧路径直接收起） */
+  useEffect(() => {
+    const all = treeAllPathsRef.current
+    if (!all || flowExpanded.size === 0) return
+    const changed: Array<[string, string]> = []
+    const drop: string[] = []
+    for (const p of flowExpanded) {
+      if (all.has(p)) continue
+      // 旧路径消失：同目录下找唯一的新 .zyflow 候选（改名后目录不变、基名变；
+      // 多候选或零候选都收起——多候选无法确定映射关系）
+      const dir = p.includes('/') ? p.slice(0, p.lastIndexOf('/') + 1) : ''
+      const candidates = [...all].filter((q) => q !== p && q.startsWith(dir) && q.toLowerCase().endsWith('.zyflow'))
+      if (candidates.length === 1) changed.push([p, candidates[0]])
+      else drop.push(p)
+    }
+    if (changed.length === 0 && drop.length === 0) return
+    setFlowExpanded(() => {
+      const next = new Set(flowExpanded)
+      for (const [oldP, newP] of changed) {
+        next.delete(oldP)
+        next.add(newP)
+      }
+      for (const d of drop) next.delete(d)
+      return next
+    })
+    setFlowLists((lm) => {
+      const ln = new Map(lm)
+      for (const [oldP, newP] of changed) {
+        const items = ln.get(oldP)
+        if (items) {
+          ln.delete(oldP)
+          ln.set(newP, items)
+        }
+      }
+      for (const d of drop) ln.delete(d)
+      return ln
+    })
+  }, [tree, flowExpanded])
+
+  const toggleFlowList = useCallback((path: string) => {
+    // 收起：清列表数据
+    if (flowExpanded.has(path)) {
+      setFlowExpanded((prev) => {
+        const next = new Set(prev)
+        next.delete(path)
+        return next
+      })
+      setFlowLists((m) => {
+        const n = new Map(m)
+        n.delete(path)
+        return n
+      })
+      return
+    }
+    // 展开：板上正开着 → 直接用板上数据（更快且最新）；否则读文件 JSON
+    setFlowExpanded((prev) => new Set(prev).add(path))
+    const project = useAppStore.getState().project
+    const st = useBoardStore.getState()
+    const live = st.nodes.filter(
+      (n) => n.type === 'wf' && (n.data as { srcFlow?: string }).srcFlow === path,
+    )
+    if (live.length > 0) {
+      setFlowLists((m) => {
+        const n = new Map(m)
+        n.set(path, live.map((ln) => ({
+          id: ln.id,
+          title: String(ln.data.title ?? ''),
+          nodeType: String(ln.data.nodeType ?? '') || undefined,
+        })))
+        return n
+      })
+      return
+    }
+    if (!project) return
+    void (async () => {
+      try {
+        const raw = await project.readFile(path)
+        const data = JSON.parse(raw) as { nodes?: Array<{ id: string; data?: { title?: string; nodeType?: string } }> }
+        const list = (data.nodes ?? []).map((fn) => ({
+          id: fn.id,
+          title: String(fn.data?.title ?? ''),
+          nodeType: fn.data?.nodeType || undefined,
+        }))
+        setFlowLists((m) => {
+          const n = new Map(m)
+          n.set(path, list)
+          return n
+        })
+      } catch {
+        canvasToast('读取工作流文件失败', 'error')
+      }
+    })()
+  }, [flowExpanded])
+
+  /** 板上打开态的 .zyflow 集合变化时同步刷新已展开的列表（srcFlow 已回写，
+   *  连线/断线落盘后 srcFlow 变化 → live 数据即时反映新分组）。
+   *  live 为空（组已下板/关闭）时不覆盖——保留文件里的节点列表，
+   *  组关闭后目录树下拉仍能显示节点（2026-11-04 验收反馈 #1） */
+  useEffect(() => {
+    if (flowExpanded.size === 0) return
+    const st = useBoardStore.getState()
+    setFlowLists((prev) => {
+      let changed = false
+      const next = new Map(prev)
+      for (const path of flowExpanded) {
+        const live = st.nodes.filter(
+          (n) => n.type === 'wf' && (n.data as { srcFlow?: string }).srcFlow === path,
+        )
+        if (live.length === 0) continue
+        const list = live.map((n) => ({
+          id: n.id,
+          title: String(n.data.title ?? ''),
+          nodeType: String(n.data.nodeType ?? '') || undefined,
+        }))
+        const old = prev.get(path)
+        if (!old || old.length !== list.length || old.some((o, i) => o.id !== list[i].id)) {
+          next.set(path, list)
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [boardNodes, flowExpanded])
+
+  /* ── 拖节点出组（§3.2 规则 5）：drop 到组外目录 → 确认断线 → 独立成文件 ──
+   *  桥接检查：断掉 B 的线可能连带 A-C 分离（A-B-C 链），弹窗明示连带后果 */
+  const [dragFlowNode, setDragFlowNode] = useState<{ nodeId: string; src: string } | null>(null)
+
+  const commitFlowNodeOut = useCallback(async (nodeId: string, src: string) => {
+    const st = useBoardStore.getState()
+    const node = st.nodes.find((n) => n.id === nodeId && n.type === 'wf')
+    if (!node) {
+      canvasToast('该节点已不在画板上（可能已被关闭/删除）', 'warn')
+      return
+    }
+    const title = String(node.data.title ?? nodeId)
+    // 该节点的全部连线
+    const relEdges = st.edges.filter((e) => e.source === nodeId || e.target === nodeId)
+    if (relEdges.length === 0) {
+      canvasToast('该节点没有连线，已是独立工作流', 'warn')
+      return
+    }
+    // 桥接连带分析：断掉 nodeId 的线后，原组剩余节点会额外分裂出几个连通分量
+    const wfNodes = st.nodes.filter((n) => n.type === 'wf')
+    const others = wfNodes.filter((n) => n.id !== nodeId)
+    const remainEdges = st.edges.filter((e) => e.source !== nodeId && e.target !== nodeId)
+    const { computeFlowGroups } = await import('@/lib/canvas/flowGrouping')
+    const beforeGroups = computeFlowGroups(others, st.edges).length
+    const afterGroups = computeFlowGroups(others, remainEdges).length
+    const splitNote = afterGroups > beforeGroups
+      ? `\n⚠ 桥接后果：断开后原组剩余节点将额外分裂为 ${afterGroups} 组（${afterGroups - beforeGroups + 1} 部分）——如 A-B-C 链断 B 后 A 与 C 也分离，各自成为独立文件。`
+      : ''
+    const edgeLines = relEdges
+      .slice(0, 8)
+      .map((e) => {
+        const other = e.source === nodeId ? e.target : e.source
+        const otherNode = st.nodes.find((n) => n.id === other)
+        const arrow = e.source === nodeId ? '→' : '←'
+        const et = String((e.data as { edgeType?: string } | undefined)?.edgeType ?? 'context')
+        return `· ${arrow}「${String(otherNode?.data.title ?? other)}」（${et}）`
+      })
+      .join('\n')
+    const more = relEdges.length > 8 ? `\n… 等共 ${relEdges.length} 条` : ''
+    const confirmed = await useDialogStore.getState().askConfirm({
+      title: '拖出节点 · 断开全部连线',
+      message: `把「${title}」拖出「${src.split('/').pop()}」将断开它的全部 ${relEdges.length} 条连线：\n${edgeLines}${more}${splitNote}\n确认后该节点独立成文件（重新连线可自动并回）。`,
+      danger: true,
+    })
+    if (!confirmed) return
+    st.removeEdges(relEdges.map((e) => e.id))
+    canvasToast(`已断开「${title}」的 ${relEdges.length} 条连线 · 已拆分为独立文件`)
+  }, [])
 
   /* ── 框选（2026-09，类 Windows 资源管理器）：空白处按住左键拖出选框，
    *  与行矩形相交的文件/目录进入选中集。选中集支持：
@@ -383,26 +629,45 @@ export function ProjectTree() {
     const st = useBoardStore.getState()
     if (target.isDir) {
       const prefix = target.path === '.' ? '' : `${target.path}/`
-      // 目录：匹配 path 前缀的节点 + srcFlow 指向目录内 .zyflow 的 wf 节点
-      const hit = st.nodes.filter((n) => {
-        const p = n.data.path as string | undefined
-        if (p && (prefix === '' || p.startsWith(prefix))) return true
-        const src = (n.data as { srcFlow?: string }).srcFlow
-        return !!src && (prefix === '' || src.startsWith(prefix))
-      })
-      if (hit.length === 0) {
+      // 目录：匹配 path 前缀的文件节点 + srcFlow 指向目录内 .zyflow 的 wf 节点。
+      // wf 节点按"整组文件"归档关闭（closeFlows current：内容已在 .zyflow 里，
+      // 关闭=收进文件可重开）——活文件机制下不删除（2026-11-04 修正：原实现
+      // deleteNode 真删除节点，目录一关工作流全没了）
+      const hitFiles = st.nodes.filter(
+        (n) => typeof n.data.path === 'string' && (prefix === '' || (n.data.path as string).startsWith(prefix)),
+      )
+      const dirZyflows = new Set(
+        st.nodes
+          .filter((n) => n.type === 'wf' && (n.data as { srcFlow?: string }).srcFlow?.startsWith(prefix))
+          .map((n) => (n.data as { srcFlow?: string }).srcFlow as string),
+      )
+      if (hitFiles.length === 0 && dirZyflows.size === 0) {
         canvasToast('画板中没有该文件夹的节点', 'warn')
         return
       }
-      // wf 子图节点无 path 归档语义，直接 remove（等同删节点）；
-      // 文件节点走 closeNode 归档（保留重开能力）
-      hit.forEach((n) => {
-        if (n.data.path) st.closeNode(n.id)
-        else st.deleteNode(n.id)
-      })
-      canvasToast(`已在画板中关闭 ${hit.length} 个节点`)
+      let closedWf = 0
+      for (const flowPath of dirZyflows) {
+        const r = await st.closeFlows(flowPath)
+        if (r) closedWf += r.count
+      }
+      hitFiles.forEach((n) => st.closeNode(n.id))
+      canvasToast(
+        closedWf > 0
+          ? `已在画板中关闭 ${hitFiles.length} 个文件节点、${closedWf} 个工作流节点（文件保留，双击 .zyflow 重开）`
+          : `已在画板中关闭 ${hitFiles.length} 个节点`,
+      )
+      if (dirZyflows.size > 0) void useAppStore.getState().refreshTree()
     } else {
       const hit = st.nodes.filter((n) => (n.data.path as string | undefined) === target.path)
+      // .zyflow 文件行：板上该组节点按整组关闭（内容收进文件）
+      if (target.name.toLowerCase().endsWith('.zyflow')) {
+        const r = await st.closeFlows(target.path)
+        if (r) {
+          canvasToast(`已在画板中关闭 ${r.count} 个工作流节点（${target.name} 保留可重开）`)
+          void useAppStore.getState().refreshTree()
+          return
+        }
+      }
       if (hit.length === 0) {
         canvasToast('画板中没有该文件的节点', 'warn')
         return
@@ -484,7 +749,10 @@ export function ProjectTree() {
       }}
       onDragLeave={(e) => {
         // 离开整棵树才清根高亮（子元素间移动会触发 leave，需包含检查）
-        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropTarget(null)
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setDropTarget(null)
+          setDragFlowNode(null)
+        }
       }}
       onDrop={(e) => {
         e.preventDefault()
@@ -493,6 +761,14 @@ export function ProjectTree() {
         // 外部文件上传优先（DataTransfer 带 files = 系统资源管理器拖入）
         if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
           void commitUpload(e.dataTransfer.files, dest)
+          return
+        }
+        // 拖节点出组（dataTransfer 专用类型标记，drop 在组外 = 出组断线）
+        const flowPayload = e.dataTransfer.getData('application/x-zy-flownode')
+        if (flowPayload) {
+          const drag = dragFlowNode
+          setDragFlowNode(null)
+          if (drag) void commitFlowNodeOut(drag.nodeId, drag.src)
           return
         }
         // 树内移动：dragSrc 由 TreeNode 的 onDragStart 写入
@@ -532,6 +808,12 @@ export function ProjectTree() {
         marqueeActiveRef={marqueeActiveRef}
         pathToState={pathToState}
         zyflowOpened={zyflowOpened}
+        flowExpanded={flowExpanded}
+        flowLists={flowLists}
+        onToggleFlowList={toggleFlowList}
+        flowNodeDrag={dragFlowNode}
+        onFlowNodeDragStart={setDragFlowNode}
+        onFlowNodeDrop={(nodeId, src) => void commitFlowNodeOut(nodeId, src)}
         registerRow={(p, el) => {
           if (el) rowRefs.current.set(p, el)
           else rowRefs.current.delete(p)
@@ -598,6 +880,19 @@ export function ProjectTree() {
               </button>
               <div role="separator" className="my-1 h-px bg-zy-border-soft" />
             </>
+          )}
+          {/* 方案 §6.2（2026-11-04）：清理未引用产物——design/assets 目录专属菜单项。
+              §4.3 呈现已回退为普通目录（语义化命名落地后平铺可读，一致性优先），
+              清理能力保留在右键菜单 */}
+          {ctxMenu.isDir && ctxMenu.path === 'design/assets' && (
+            <button
+              role="menuitem"
+              onClick={() => void handleCleanOrphans()}
+              className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-zy-text transition-colors hover:bg-zy-accent/10 hover:text-zy-accent"
+            >
+              <Trash2 className="h-3.5 w-3.5 text-zy-text-dim" />
+              清理未引用产物（移入 .trash）
+            </button>
           )}
           {ctxMenu.path !== '.' && (
             <button
@@ -684,6 +979,19 @@ interface TreeNodeExtraProps {
   pathToState: Map<string, string | undefined>
   /** 已铺开的 .zyflow 文件路径集合 */
   zyflowOpened: Set<string>
+  /* ── .zyflow 展开节点列表（2026-11-04 自动分组方案 §3.2）── */
+  /** 已展开节点列表的 .zyflow 路径集 */
+  flowExpanded: Set<string>
+  /** .zyflow → 节点列表数据（展开层渲染用） */
+  flowLists: Map<string, Array<{ id: string; title: string; nodeType?: string }>>
+  /** 展开/收起节点列表 */
+  onToggleFlowList: (path: string) => void
+  /** 拖拽中的组内节点（null = 无；drop 组外触发断线确认） */
+  flowNodeDrag: { nodeId: string; src: string } | null
+  /** 节点列表行拖拽状态写入（onDragStart/onDragEnd 双向） */
+  onFlowNodeDragStart: (v: { nodeId: string; src: string } | null) => void
+  /** 节点 drop 到组外目录：确认断线（ProjectTree 持有实现） */
+  onFlowNodeDrop: (nodeId: string, src: string) => void
 }
 
 /** 重命名行内输入框：Enter 提交 / Esc 取消 / blur 提交 */
@@ -755,6 +1063,12 @@ function TreeNode({
   rootLabel,
   pathToState,
   zyflowOpened,
+  flowExpanded,
+  flowLists,
+  onToggleFlowList,
+  flowNodeDrag,
+  onFlowNodeDragStart,
+  onFlowNodeDrop,
 }: {
   node: FileNode
   path: string
@@ -776,6 +1090,9 @@ function TreeNode({
   const isOpen = expanded.has(path)
   const isFlash = !isDir && flashPaths.has(path)
   const isRenaming = renaming?.path === path
+  // §3.2：.zyflow 节点列表展开态
+  const flowListOpen = isZyflow && flowExpanded.has(path)
+  const flowListItems = isZyflow ? flowLists.get(path) : undefined
 
   const handleClick = (e?: React.MouseEvent) => {
     if (isRenaming) return
@@ -874,6 +1191,15 @@ function TreeNode({
       onDropUpload(e.dataTransfer.files, path)
       return
     }
+    // 拖节点出组（专用 dataTransfer 类型）：drop 到目录 = 出组断线（组外语义）。
+    // 节点不是文件，无移动语义——任何组外 drop 一律走断线确认（方案规则 5）
+    const flowPayload = e.dataTransfer.getData('application/x-zy-flownode')
+    if (flowPayload && flowNodeDrag) {
+      const drag = flowNodeDrag
+      onFlowNodeDragStart(null)
+      onFlowNodeDrop(drag.nodeId, drag.src)
+      return
+    }
     // 批量移动：拖拽源在选中集且集合 >1 → 移动整个选中集（跳过目录自身，如拖父文件夹本身）
     if (src && selectedPaths.has(src) && selectedPaths.size > 1) {
       selectedPaths.forEach((p) => {
@@ -929,6 +1255,21 @@ function TreeNode({
           <ChevronRight
             className={`h-3 w-3 shrink-0 text-zy-text-dim transition-transform ${isOpen ? 'rotate-90' : ''}`}
           />
+        ) : isZyflow ? (
+          // §3.2：.zyflow 可展开节点列表（与目录同款箭头；点击箭头不触发铺开）
+          <span
+            role="button"
+            aria-label={flowListOpen ? '收起节点列表' : '展开节点列表'}
+            className="flex h-3.5 w-3 shrink-0 items-center justify-center"
+            onClick={(e) => {
+              e.stopPropagation()
+              onToggleFlowList(path)
+            }}
+          >
+            <ChevronRight
+              className={`h-3 w-3 text-zy-text-dim transition-transform ${flowListOpen ? 'rotate-90' : ''}`}
+            />
+          </span>
         ) : (
           <span className="w-3 shrink-0" />
         )}
@@ -960,6 +1301,77 @@ function TreeNode({
         )}
         </button>
       </Tooltip>
+      {/* §3.2：.zyflow 展开的节点列表（只读）——点击定位画板、拖出行断线。
+          *  列表不可拖删改（编辑去画板）；flowListItems 为 undefined = 读取中 */}
+      {isZyflow && flowListOpen && (
+        <div className="w-full py-0.5">
+          {flowListItems === undefined ? (
+            <div
+              className="px-1 py-[3px] text-[11px] text-zy-text-dim"
+              style={{ paddingLeft: (depth + 1) * 14 + 8 }}
+            >
+              读取节点列表…
+            </div>
+          ) : flowListItems.length === 0 ? (
+            <div
+              className="px-1 py-[3px] text-[11px] text-zy-text-dim"
+              style={{ paddingLeft: (depth + 1) * 14 + 8 }}
+            >
+              （该组暂无节点）
+            </div>
+          ) : (
+            flowListItems.map((item) => (
+              <div
+                key={item.id}
+                draggable
+                onDragStart={(e) => {
+                  // 节点出组拖拽：专用类型 + 板上 id 标记（drop 组外 → 确认断线）
+                  e.dataTransfer.setData('application/x-zy-flownode', item.id)
+                  e.dataTransfer.setData('text/plain', item.title)
+                  e.dataTransfer.effectAllowed = 'move'
+                  onFlowNodeDragStart({ nodeId: item.id, src: path })
+                }}
+                onDragEnd={() => onFlowNodeDragStart(null)}
+                onClick={() => {
+                  // 点击节点：板上存在 → fitView 定位；不在板上（文件已关）→ 铺开后定位
+                  const st = useBoardStore.getState()
+                  const hit = st.nodes.find((n) => n.id === item.id && n.type === 'wf')
+                  if (hit) {
+                    revealNode(hit.id)
+                    return
+                  }
+                  void (async () => {
+                    const count = await st.openFlowFile(path)
+                    if (count > 0) {
+                      const after = useBoardStore.getState().nodes.find(
+                        (n) => n.id === item.id && n.type === 'wf',
+                      )
+                      if (after) revealNode(after.id)
+                    }
+                  })()
+                }}
+                className="group/flownode flex w-full cursor-grab items-center gap-1 rounded px-1 py-[3px] text-[11px] text-zy-text-soft transition-colors hover:bg-zy-bg hover:text-zy-text"
+                style={{ paddingLeft: (depth + 1) * 14 + 10 }}
+                title={`${item.title} · 点击定位到画板 · 拖出组 = 断开全部连线`}
+              >
+                <CircleIcon className="h-2 w-2 shrink-0 text-zy-text-dim" />
+                <span className="min-w-0 flex-1 truncate text-left">
+                  {item.title}
+                  {item.nodeType && (
+                    <span className="ml-1 shrink-0 text-zy-text-dim">[{NODE_TYPE_CN[item.nodeType] ?? item.nodeType}]</span>
+                  )}
+                </span>
+                <span
+                  className="shrink-0 text-[10px] text-zy-text-dim opacity-0 transition-opacity group-hover/flownode:opacity-100"
+                  title="拖出组"
+                >
+                  拖出
+                </span>
+              </div>
+            ))
+          )}
+        </div>
+      )}
       {isDir && isOpen && (
         <>
           {/* 行内新建输入：目标目录展开层首行（R70：在当前目录下，不再浮在树顶部） */}
@@ -1006,6 +1418,12 @@ function TreeNode({
             marqueeActiveRef={marqueeActiveRef}
             pathToState={pathToState}
             zyflowOpened={zyflowOpened}
+            flowExpanded={flowExpanded}
+            flowLists={flowLists}
+            onToggleFlowList={onToggleFlowList}
+            flowNodeDrag={flowNodeDrag}
+            onFlowNodeDragStart={onFlowNodeDragStart}
+            onFlowNodeDrop={onFlowNodeDrop}
           />
         </>
       )}
@@ -1041,6 +1459,12 @@ function Children({
   marqueeActiveRef,
   pathToState,
   zyflowOpened,
+  flowExpanded,
+  flowLists,
+  onToggleFlowList,
+  flowNodeDrag,
+  onFlowNodeDragStart,
+  onFlowNodeDrop,
 }: {
   node: FileNode
   path: string
@@ -1083,6 +1507,12 @@ function Children({
             marqueeActiveRef={marqueeActiveRef}
             pathToState={pathToState}
             zyflowOpened={zyflowOpened}
+            flowExpanded={flowExpanded}
+            flowLists={flowLists}
+            onToggleFlowList={onToggleFlowList}
+            flowNodeDrag={flowNodeDrag}
+            onFlowNodeDragStart={onFlowNodeDragStart}
+            onFlowNodeDrop={onFlowNodeDrop}
           />
         )
       })}

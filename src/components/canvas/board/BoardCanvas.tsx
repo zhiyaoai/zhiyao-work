@@ -19,6 +19,7 @@ import {
 } from '@/store/useBoardStore'
 import { useFlowGraphStore } from '@/store/useFlowGraphStore'
 import { useAppStore } from '@/store/useAppStore'
+import { useDialogStore } from '@/store/useDialogStore'
 import { CanvasNodeView, NodeCallbackContext, WFBoardThemeContext, type NodeCallbacks } from '@/components/canvas/workflow/WorkflowCanvas'
 import { CanvasEdge, EDGE_TYPE } from '@/components/canvas/workflow/CanvasEdge'
 import type { CanvasNodeType } from '@/lib/canvas/types'
@@ -247,6 +248,23 @@ function BoardCanvasInner() {
     onSetDefaultModel: (kind, modelId, scope) => {
       useFlowGraphStore.getState().setDefaultModel(kind, modelId, scope)
     },
+    onDeleteMedia: async (id, kind, index, wantsFileDelete) => {
+      // 方案 §6.1 二选一：左键 × = 仅从历史移除（轻操作直接执行，toast 告知）；
+      // 右键 × = 连带删磁盘文件（不可逆破坏性操作 → askConfirm 确认后才走删除）。
+      // 弹窗在 UI 层（store 保持纯逻辑），删除校验在 removeNodeMediaEntry 内
+      if (wantsFileDelete) {
+        const ok = await useDialogStore.getState().askConfirm({
+          title: '删除磁盘文件',
+          message: `将从历史移除这一版${kind === 'video' ? '视频' : '图片'}，并删除 design/assets/ 下的产物文件（若被其他节点引用则跳过删文件）。此操作不可撤销。`,
+          danger: true,
+        })
+        if (!ok) return
+        await useBoardStore.getState().removeNodeMediaEntry(id, kind, index, true)
+      } else {
+        await useBoardStore.getState().removeNodeMediaEntry(id, kind, index, false)
+        canvasToast('已从历史移除（磁盘文件保留）')
+      }
+    },
     uploadingNodeIds: new Set(uploadingNodeIds),
     executingNodeIds: new Set(executingNodeIds),
   }), [uploadingNodeIds, executingNodeIds])
@@ -271,8 +289,10 @@ function BoardCanvasInner() {
   }, [revealTarget, fitView, clearReveal])
 
   /**
-   * Delete/Backspace：wf 节点=真删除（连边一并清）；制品节点=关闭归档（可重开）；
-   * 选中的边=删除连线（易用性#1：选中线后可直接退格删，与 Figma 等画板工具一致）。
+   * Delete/Backspace：制品节点=关闭归档（可重开）；wf 节点=无操作
+   * （2026-11-04 用户定稿：退格不该碰工作流——删除有右键/删除按钮 +
+   * 确认防线，收起有 closeFlows，误触零代价）；选中的边=删除连线
+   * （易用性#1：选中线后可直接退格删，与 Figma 等画板工具一致）。
    * 禁用 React Flow 默认删除（deleteKeyCode={null}），避免节点直接消失违反「关闭≠删除」模型
    */
   useEffect(() => {
@@ -291,11 +311,14 @@ function BoardCanvasInner() {
       }
       const selected = bs.nodes.filter((n) => n.selected)
       if (selected.length === 0) return
-      e.preventDefault()
-      for (const n of selected) {
-        if (n.type === 'wf') bs.deleteNode(n.id)
-        else closeNode(n.id)
+      // wf 节点无操作（哪怕全选集都是 wf）；制品节点仍走关闭归档
+      const boardSel = selected.filter((n) => n.type !== 'wf')
+      if (boardSel.length === 0) {
+        e.preventDefault()
+        return
       }
+      e.preventDefault()
+      for (const n of boardSel) closeNode(n.id)
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -500,19 +523,12 @@ function BoardCanvasInner() {
               if (node.type === 'wf') {
                 // 活文件语义：该节点来源文件（菜单项 1 只关它）
                 const nodeSrcFlow = (node.data as { srcFlow?: string }).srcFlow
-                // 打开中的工作流文件数（多文件并存时显示"关当前"选项）
-                const openFlowFiles = new Set(
-                  nodes
-                    .filter((n) => n.type === 'wf')
-                    .map((n) => (n.data as { srcFlow?: string }).srcFlow)
-                    .filter((v): v is string => !!v),
-                )
                 return (
                   <>
                     <div className="truncate px-2 pb-1 pt-0.5 text-[10px] uppercase tracking-wide text-zy-text-dim">
                       {node.data.title}
                     </div>
-                    <CtxItem label="删除节点（含连线）" danger onClick={() => { useBoardStore.getState().deleteNode(node.id); setCtxMenu(null) }} />
+                    <CtxItem label="删除节点（含连线）" danger onClick={() => { void useBoardStore.getState().deleteNodesWithUndo([node.id], { confirmOnHasOutput: true }); setCtxMenu(null) }} />
                     <div className="mx-1 my-1 border-t border-zy-border/60" />
                     <div className="px-2 pb-1 pt-0.5 text-[10px] uppercase tracking-wide text-zy-text-dim">工作流</div>
                     {/* 活文件关闭三选项（第三阶段-11 重做）。文件已实时保存——
@@ -523,7 +539,7 @@ function BoardCanvasInner() {
                         icon={<Workflow className="h-3.5 w-3.5 text-zy-cyan/70" />}
                         onClick={() => {
                           void (async () => {
-                            const r = await useBoardStore.getState().closeFlows('current', nodeSrcFlow)
+                            const r = await useBoardStore.getState().closeFlows(nodeSrcFlow)
                             if (r) canvasToast(`已关闭 ${r.count} 个节点（${r.files[0]}）`)
                             else canvasToast('没有找到该文件的工作流节点', 'warn')
                           })()
@@ -531,37 +547,6 @@ function BoardCanvasInner() {
                         }}
                       />
                     )}
-                    <CtxItem
-                      label="关闭所有工作流"
-                      icon={<Workflow className="h-3.5 w-3.5 text-zy-cyan/70" />}
-                      onClick={() => {
-                        void (async () => {
-                          const r = await useBoardStore.getState().closeFlows('all')
-                          if (r) {
-                            canvasToast(
-                              r.files.length > 1
-                                ? `已关闭 ${r.count} 个节点，分存 ${r.files.length} 个文件（${r.files.map((f) => f.split('/').pop()).join('、')}）`
-                                : `已关闭 ${r.count} 个节点（${r.files[0]}）`,
-                            )
-                          } else canvasToast('画板没有可关闭的工作流节点', 'warn')
-                        })()
-                        setCtxMenu(null)
-                      }}
-                    />
-                    {openFlowFiles.size > 1 || !nodeSrcFlow ? (
-                      <CtxItem
-                        label="合并所有工作流为新文件"
-                        icon={<Workflow className="h-3.5 w-3.5 text-zy-cyan/70" />}
-                        onClick={() => {
-                          void (async () => {
-                            const r = await useBoardStore.getState().closeFlows('merge')
-                            if (r) canvasToast(`已合并 ${r.count} 个节点到 ${r.files[0]}`)
-                            else canvasToast('画板没有可合并的工作流节点', 'warn')
-                          })()
-                          setCtxMenu(null)
-                        }}
-                      />
-                    ) : null}
                   </>
                 )
               }

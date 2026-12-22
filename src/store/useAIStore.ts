@@ -7,7 +7,7 @@ import { resetIndex, indexFile } from '@/lib/codeIndex'
 import { debugLog } from '@/lib/tools'
 import { loadLocalMcpSchemas } from '@/lib/mcpLocal'
 
-import { OFFICE_PROMPT, CODE_PROMPT, CANVAS_PROMPT_GATE, CANVAS_PROMPT_BASE, CANVAS_PROMPT_STORY, CANVAS_PROMPT_DIRECTOR, CANVAS_STORY_TRIGGERS, CANVAS_DIRECTOR_TRIGGERS, PLAN_PHASE_PROMPT, TODO_RULES_PROMPT, TERM_VIDEO_SEGMENT, resolveLayerActivation, LAYER_TRIGGER_SCAN_LIMIT, STORY_ACTIVE_WINDOW, DIRECTOR_ACTIVE_WINDOW } from '@/lib/prompts'
+import { OFFICE_PROMPT, CODE_PROMPT, CANVAS_PROMPT_GATE, CANVAS_PROMPT_BASE, CANVAS_PROMPT_STORY, CANVAS_PROMPT_DIRECTOR, CANVAS_DIRECTOR_TRIGGERS, PLAN_PHASE_PROMPT, TODO_RULES_PROMPT, TERM_VIDEO_SEGMENT, resolveLayerActivation, LAYER_TRIGGER_SCAN_LIMIT, STORY_ACTIVE_WINDOW, DIRECTOR_ACTIVE_WINDOW } from '@/lib/prompts'
 // P8：Agent 白名单联动注入判定用（OFFICE_TOOLS=办公组工具名；代码侧=文件组+终端组）
 import { OFFICE_TOOLS } from '@/lib/tools/handlers/office'
 import { TERMINAL_TOOLS } from '@/lib/tools/handlers/terminal'
@@ -1913,37 +1913,11 @@ export const useAIStore = create<AIState>()(
     const newUserContentForLayers = content.trim()
     contextGuard.layerActivation = { baseActiveUntil: null, storyActiveUntil: null, directorActiveUntil: null }
 
-    // 剧本路由硬守卫状态（2026-09）：scriptDetected = 任务文本命中剧本类特征
-    // （复用 L2 STORY 触发词 + 长度门槛——短指令"画只猫"不是剧本）；
-    // storyboardRouteSatisfied = 已调过 canvas_script_to_storyboard 或守卫已触发过
-    // （每任务只提醒一次，防连环打断）
-    const scriptDetectedInUserMsg = content.trim().length > 200
-      && CANVAS_STORY_TRIGGERS.some((kw) => content.includes(kw))
-    let storyboardRouteSatisfied = false
-
-    // F1 预注入路由指令（2026-09-21 trace 实证修正）：旧守卫在首个手工建节点
-    // 执行后注入提醒——对 AI 而言切 storyboard = 在刚铺的节点上叠重复节点，
-    // 继续手工路径反而是理性选择，守卫沦为马后炮（121 万 token 实测未拦截）。
-    // 改为任务开始时预注入：剧本检测命中即在用户消息后紧跟高显著性路由指令，
-    // 让 AI 第一个画板操作前就看到；成功路由则零打扰
-    if (scriptDetectedInUserMsg) {
-      // 长输入存档提示（2026-09）：剧本原文已落盘 .zyctx/，路由指令直接带路径——
-      // canvas_script_to_storyboard 的 script 参数应传**完整剧本**，若上下文压缩
-      // 已截断你看到的原文，先 read_file 存档路径恢复全文再传参
-      const archiveHint = content.length > 800
-        ? `\n\n[原文存档] 用户消息超 800 字，完整原文已存档为 .zyctx/user-${userMsg.id}.md（若你在上下文中看到"...(已压缩，原文 N 字符)"标记，read_file 该路径恢复全文——storyboard 的 script 参数须传完整剧本，不得用截断版）。`
-        : ''
-      const routePreDirective: ChatMessage = {
-        id: genId(),
-        role: 'user',
-        content: `[系统指令·强制路由] 检测到剧本类任务。你的第一个画板写操作**必须是 canvas_script_to_storyboard**（整段剧本传入 script 参数）：它由后端单次 LLM 完成节拍估算+拆段+全部镜头 prompt+资产定妆解析（不占你的对话 token），前端连带铺建定妆图与全部参考边，轮数从 30+ 压到 ~8 轮（每轮全量重读 ~40K 上下文，轮数即成本）。**storyboard 铺完后（含用户指定自定义模板/风格的场景）**：保留它铺的节点骨架与连线，用 canvas_update_node 的 append_prompt 按用户模板逐节点改写 prompt——这是正常加工，**不违反本指令**；"绕过"仅指用 add_node 手工重建 storyboard 已铺的结构。**禁止 delete+add 重建**（实测删除重建循环烧掉 10+ 轮）——结构不对就 update 单点修，仅多余节点才 delete。执行顺序无歧义：改写期间无需停下确认；全部 prompt 就绪后输出摘要等用户回复"执行"，再 canvas_execute（拓扑分层自动先定妆后分镜，一次调用推进全图）。例外（需在回复中说明理由后才可手工建节点）：(a) storyboard 刚刚明确失败（E_LLM_PARSE/超时）；(b) 用户指定特殊分段/节奏。${archiveHint}`,
-        createdAt: Date.now(),
-        status: 'done',
-        internal: true,
-      }
-      setMsgs((msgs) => [...msgs, routePreDirective])
-      debugLog('[ReAct] 剧本路由守卫：任务开始即预注入强制路由指令')
-    }
+    // 剧本路由硬守卫（2026-11-05 用户定稿移除）：预注入「[系统指令·强制路由]」
+    // 指令与首个手工建节点拦截提醒，连同 L2 强制路由文案——按用户决策整体下线。
+    // 理由：路由约束造成"不可满足义务"式的对抗（AI 被迫在指令与实际任务间摇摆），
+    // 且 storyboard 优先已降级为 L2 里的建议性推荐（省 token 的利益说明保留，
+    // 选择权交还 AI）。代码层不再有任何剧本类任务的强制路径。
 
     // 任务级隔离（P1-A3，对标 Trae 新任务上下文清理）：
     // 旧启发式（消息>15字即判新任务）误伤正常追问——长任务里任何 >15 字的追问
@@ -2202,15 +2176,8 @@ export const useAIStore = create<AIState>()(
     let pendingBreakSigList: string[] = []
     // 失败死循环文案分流标志（lastFailureLoopAllSuccess 在 executeToolBatch 后更新）
     let lastFailureLoopAllSuccess = false
-    // 变参连续读取计数（2026-09）：canvas_get_snapshot 幂等豁免后的软提醒依据
-    let idempotentReadStreak = 0
-    // 变参连环快照的累计上下文重发量（token 双阈值依据）：每轮快照全量重读，
-    // 慢模型长上下文下按次计数不够严——累计烧过阈值提前升级通牒
-    let idempotentReadTokenBurn = 0
-    // thinking 膨胀事实注入（2026-09）：幂等读取轮伴随超长 thinking——分析不改变
-    // 画板状态也不产生新信息（实测连环快照任务 10+ 轮大段 thinking 烧 40 万+）。
-    // 只注入事实不做指令，连续 2 轮才触发（单轮长思考可能是正常的复杂审核）
-    let idempotentThinkingBloatStreak = 0
+    // 变参连环快照守卫（read_streak 计数/token 累计/thinking 膨胀检测）已于
+    // 2026-11-06 按用户决策整体移除（误杀合法审核行为），相关变量随之删除。
     // P2-B（2026-09）：写入类失败重试 streak——canvas_update_node/batch_update/
     // add_node 等写入工具连续失败（invalid_json 失败回传不算——那在 parse 层）。
     // 背景：150 万事故中 6 节点改写 15 次失败重试（转义劣化/E_APPEND 乒乓混算），
@@ -3122,7 +3089,14 @@ export const useAIStore = create<AIState>()(
       // 用户消息首轮上报（save 且本轮是首轮），助手回复每轮上报；失败静默
       if (save && !isBg()) {
         const convId = streamConvId
-        const userMsgs = msgs.filter((m) => m.role === 'user' && !(m.content ?? '').trimStart().startsWith('<volatile_context>'))
+        // 上报过滤（2026-11-05 修复）：internal 消息（剧本路由守卫/干预质询/写失败
+        // 指引/死循环通牒等系统注入）绝不能进上报——首轮取 userMsgs 尾条，守卫
+        // 预注入恰好排在真实用户消息之后，旧过滤漏排 internal 导致守卫全文被
+        // 持久化成"用户消息"（恢复会话时原样显示给用户，真实消息反被顶掉）。
+        // 注：此处闭包 msgs 是压缩后的 LLMMessage[]（无 internal 字段），从 store
+        // 现场消息取
+        const liveMsgs = get().messages
+        const userMsgs = liveMsgs.filter((m) => m.role === 'user' && !m.internal && !(m.content ?? '').trimStart().startsWith('<volatile_context>'))
         if (userMsgs.length > 0 && streamConvId == null) {
           // 首轮：先上报用户消息建会话（raw 标记版优先——模板胶囊历史可辨识）
           const raw = userMsgs[userMsgs.length - 1]
@@ -3914,46 +3888,6 @@ export const useAIStore = create<AIState>()(
           break
         }
 
-        // ── 剧本路由硬守卫（2026-09）：L2 强制路由的代码层兜底 ──
-        // 实测：AI 收到剧本后仍走手工路径（get_snapshot → add_nodes → 28 次
-        // update_node），34 轮 127 万名义 token——其中 95 万是"28K 底座 × 34 轮"
-        // 的过路费。走 script_to_storyboard 时后端一次 LLM 出全部分镜+定妆
-        // （不占前端预算），前端程序化铺建，轮数坍缩到 ~8 轮。提示词约束
-        // （L2"第一个工具调用必须是 canvas_script_to_storyboard"）被无视时，
-        // 在首个画板写操作处注入一次事实提醒（不打断执行，AI 可自纠或说明理由）。
-        // 触发条件：本会话内检测到剧本类输入 + 尚未调过 storyboard + 本批含
-        // 画板建节点操作（add_nodes/add_node/apply_template）。
-        if (
-          !storyboardRouteSatisfied
-          && toolCallsToExecute.some((tc) =>
-            tc.tool === 'canvas_add_nodes' || tc.tool === 'canvas_add_node' || tc.tool === 'canvas_apply_template')
-        ) {
-          if (scriptDetectedInUserMsg) {
-            const routeGuardMsg: ChatMessage = {
-              id: genId(),
-              role: 'user',
-              content: `[系统观测] 检测到你在剧本类任务中手工建节点（add_nodes/add_node/apply_template）。系统规范要求：剧本文本类任务第一个画板操作必须是 canvas_script_to_storyboard——它由后端单次 LLM 完成节拍估算+拆段+全部镜头 prompt+资产定妆解析，前端连带铺建定妆图与全部参考边，轮数可从 30+ 压到 ~8 轮。除非 (a) 你刚试过它且明确失败（E_LLM_PARSE/超时），或 (b) 用户指定了特殊分段/节奏，否则请停止手工建节点，改调 canvas_script_to_storyboard。若你确有理由走手工路径，请在下一轮回复中说明后再继续。`,
-              createdAt: Date.now(),
-              status: 'done',
-              internal: true,
-            }
-            setMsgs((msgs) => [...msgs, routeGuardMsg])
-            toolTraceGuard({
-              guard: 'oscillation',
-              count: 1,
-              signatures: toolCallsToExecute.map((tc) => `${tc.tool} (剧本路由未走 storyboard)`),
-              message: `剧本类任务手工建节点，注入路由提醒`,
-              level: 'warn',
-            })
-            debugLog('[ReAct] 剧本路由守卫：手工建节点 detected，注入提醒')
-          }
-          // 无论是否注入提醒，本会话不再重复触发（防连环打断）
-          storyboardRouteSatisfied = true
-        }
-        if (toolCallsToExecute.some((tc) => tc.tool === 'canvas_script_to_storyboard')) {
-          storyboardRouteSatisfied = true
-        }
-
         // 死循环兜底：
         // 1. 连续 3 次相同成功调用 → 跳出
         // 2. 连续 5 次相同签名调用（含失败）→ 跳出（防止反复 edit_file 失败后重试）
@@ -3990,109 +3924,10 @@ export const useAIStore = create<AIState>()(
           if (!(e instanceof LoopGuardBreak)) throw e
           break
         }
-    // 变参连续读取软提醒（2026-09）：纯 canvas_get_snapshot 批次被幂等豁免放行后，
-    // AI 可能以不同 include_details 参数连续重刷（每轮全量返回、签名互异，两道
-    // 死循环闸全部漏过——实测 6 连拍烧 24 万名义 token）。
-    // 档位收紧（2026-09-21 二轮：4/6/7→2/3/4）：快照自防呆已落地（精简快照返回值
-    // 附全部节点 ID 清单），第 2 次快照即持有自纠所需的全部信息——无需再留 3 轮
-    // 容忍空窗（每轮空窗成本 = 全量重发 40K+，旧三档制守卫本身烧 12 万+ token）
-    if (isIdempotentReadBatch) {
-      idempotentReadStreak++
-      idempotentReadTokenBurn += estTokens
-      // thinking 膨胀事实注入（2026-09）：幂等读取 + 超长 thinking 是"用分析代替决策"
-      // 的典型形态——读取和思考都不改变画板状态。连续 2 轮命中才注入事实（单轮
-      // 豁免：storyboard 审核等场景的首次深度分析是合理的）
-      if (streamThinking.length > 3000) {
-        idempotentThinkingBloatStreak++
-        if (idempotentThinkingBloatStreak === 2) {
-          toolTraceGuard({
-            guard: 'thinking_bloat',
-            count: idempotentThinkingBloatStreak,
-            signatures: batchSigList,
-            message: `连续 ${idempotentThinkingBloatStreak} 轮快照读取伴随 ${Math.round(streamThinking.length / 1000)}K+ 字 thinking，注入事实`,
-            level: 'warn',
-          })
-          const thinkingBloatMsg: ChatMessage = {
-            id: genId(),
-            role: 'user',
-            content: `[系统观测] 你已连续两轮"快照读取 + ${Math.round(streamThinking.length / 1000)}K 字以上长篇思考"。读取不改变画板状态，思考也不会——你已两次拿到相同的信息，缺的是行动。请压缩后续思考直接行动：改写 prompt（data.prompt 覆盖）→ 补缺失连线（canvas_connect edges 一次传完）→ 输出铺板摘要等用户确认。若确实有未解决的困惑，用一段话向用户说明并求助，不要再读取加分析。`,
-            createdAt: Date.now(),
-            status: 'done',
-            internal: true,
-          }
-          setMsgs((msgs) => [...msgs, thinkingBloatMsg])
-        }
-      } else {
-        idempotentThinkingBloatStreak = 0
-      }
-      if (idempotentReadStreak === 2 || idempotentReadStreak === 3) {
-        const isFinal = idempotentReadStreak === 3
-        toolTraceGuard({
-          guard: 'read_streak',
-          count: idempotentReadStreak,
-          signatures: batchSigList,
-          message: `连续 ${idempotentReadStreak} 次快照读取（参数各异，累计约 ${Math.round(idempotentReadTokenBurn / 1000)}K token），注入${isFinal ? '最后通牒' : '强提醒'}`,
-          level: isFinal ? 'error' : 'warn',
-        })
-        // 与「事实注入」同构：role=user + internal 软注入，给 AI 自纠机会
-        const readStreakMsg: ChatMessage = {
-          id: genId(),
-          role: 'user',
-          content: isFinal
-            ? `[系统警告·最后通牒] 你已连续 ${idempotentReadStreak} 次调用 canvas_get_snapshot。快照是幂等读取，画板状态自上次读取以来没有任何变化——你缺的不是信息，是决策。**立即停止读取**，基于已有信息行动：上一次快照返回的 message 中已附全部节点 ID 清单，把需要的 ID 传入 include_details 一次查齐即可。若你无法决定下一步，直接输出当前进展摘要与你的困惑点向用户求助，不要再调用 canvas_get_snapshot（第 4 次将强制终止任务）。`
-            : `[系统观测·强提醒] 你已连续 ${idempotentReadStreak} 次调用 canvas_get_snapshot。快照是幂等读取——画板没变，重读不会带来新信息，每次读取都是全量重读上下文的纯成本。你缺的不是信息而是决策：①上一次快照的 message 已附全部节点 ID——把它们传入 include_details 一次拿到所有完整 prompt；②若上下文里旧快照已老化——节点 id/type/title/status 摘要仍在历史消息中；③若不确定下一步——直接按"改写 prompt → 输出摘要 → 等执行确认"推进。请基于已有信息推进任务，不要再刷快照。`,
-          createdAt: Date.now(),
-          status: 'done',
-          internal: true,
-        }
-        setMsgs((msgs) => [...msgs, readStreakMsg])
-      }
-      // token 双阈值：单任务连环快照累计烧过 100K token 时直接升级通牒（慢模型长
-      // 上下文下按次计数不够严——每轮重发量大时提前拦截，与次数阈值并行生效）
-      if (idempotentReadStreak < 3 && idempotentReadTokenBurn > 100000) {
-        idempotentReadStreak = 3
-        toolTraceGuard({
-          guard: 'read_streak',
-          count: idempotentReadStreak,
-          signatures: batchSigList,
-          message: `快照读取累计约 ${Math.round(idempotentReadTokenBurn / 1000)}K token 超过 100K 阈值，直接升级最后通牒`,
-          level: 'error',
-        })
-        const burnUltimatumMsg: ChatMessage = {
-          id: genId(),
-          role: 'user',
-          content: `[系统警告·最后通牒] 本次任务连环快照读取已累计消耗约 ${Math.round(idempotentReadTokenBurn / 1000)}K token（每次快照全量重读上下文）。上一次快照 message 中已附全部节点 ID——需要详情就把这些 ID 传入 include_details 一次查齐；否则立即基于已有信息行动或输出困惑点向用户求助。再次无进展的连环快照将强制终止任务。`,
-          createdAt: Date.now(),
-          status: 'done',
-          internal: true,
-        }
-        setMsgs((msgs) => [...msgs, burnUltimatumMsg])
-      }
-      if (idempotentReadStreak >= 4) {
-        // 两次提醒（2/3 前均已有机会）后仍重读——视为读取成瘾性死循环，强制终止。
-        // 不走 pushLoopGuardMessage（那是同签名口径），此处按行为守卫单独截停
-        toolTraceGuard({
-          guard: 'read_streak',
-          count: idempotentReadStreak,
-          signatures: batchSigList,
-          message: `连续 ${idempotentReadStreak} 次快照读取，两次提醒无效，强制终止`,
-          level: 'error',
-        })
-        const terminateMsg: ChatMessage = {
-          id: genId(),
-          role: 'user',
-          content: `⚠ 检测到 AI 连续 ${idempotentReadStreak} 次快照读取（三次提醒均未采纳），已自动停止本次任务。快照是幂等读取，反复读取不改变画板状态——AI 陷入了"读取替代决策"的行为循环。建议：反馈本条给 AI 让其基于已有信息直接行动，或描述具体目标后重试。`,
-          createdAt: Date.now(),
-          status: 'done',
-        }
-        setMsgs((msgs) => [...msgs, terminateMsg])
-        break
-      }
-    } else {
-      idempotentReadStreak = 0
-      idempotentReadTokenBurn = 0
-      idempotentThinkingBloatStreak = 0
-    }
+        // 变参连环快照守卫（read_streak 三档提醒/通牒/终断）已于 2026-11-06 按用户
+        // 决策整体移除：判定只看"连续快照次数"不看画板是否变化/是否在拿新信息，
+        // 会误杀"分批 include_details 审核大画板""写入后核对"等合法行为。连环快照
+        // 的 token 成本由快照自防呆（返回附全部节点 ID）与用户停止按钮兜底。
 
         // ============ 并行工具执行（已拆分为 executeToolBatch，保持行为一致） ============
         // 注：不自动标记 todo 状态——todo_write 工具是唯一写入者（对标 Trae）
@@ -4501,12 +4336,19 @@ export const useAIStore = create<AIState>()(
       // 使用 ServerMessage 类型（types/index.ts 中定义，对齐后端 MessageOut schema）
       const messages: ChatMessage[] = (data.messages ?? []).map((m: ServerMessage) => {
         const meta = m.metadata ?? {}
+        // 旧数据清洗（2026-11-05 修复）：历史会话曾被污染——internal 系统注入
+        //（剧本路由守卫「[系统指令·强制路由]」/干预质询「[系统观测·干预]」等）
+        // 被当用户消息持久化，恢复后原样显示。按前缀识别重新标 internal 隐藏
+        const wasInternalSystemInject =
+          m.role === 'user' &&
+          /^\[(系统指令|系统观测|系统警告|系统)\]/.test((m.content ?? '').trimStart())
         return {
           id: `server-${m.id}`,
           role: m.role as 'user' | 'assistant' | 'tool',
           content: m.content,
           createdAt: new Date(m.created_at).getTime(),
           status: 'done' as const,
+          ...(wasInternalSystemInject ? { internal: true } : {}),
           // P1-4 消息树：父消息 id + 兄弟数/序号 + 自身 DB id（‹k/n› 切换器数据源）
           serverId: m.id,
           ...(m.parent_id != null ? { serverParentId: m.parent_id } : {}),

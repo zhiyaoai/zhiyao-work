@@ -59,60 +59,11 @@ function normalizeNodeType(raw: unknown): { type: CanvasNodeType; corrected: boo
 /** 快照默认输出的 prompt 截断上限（字符） */
 const SNAPSHOT_PROMPT_CAP = 200
 
-/* ── P0（2026-09-23）@图片N 引用纪律防线：写入时校验 ──
- * 归因：AI 写视频 prompt 正文用自然语言描述资产（"程序员坐在电脑前"）而不用
- * @图片N 引用——绑定区声明只是"注释"，@图片N 才是生成模型的像素注入指令。
- * 生成模型不会从绑定区反向推理"程序员=图片2"。纯提示词压不住"描述惯性"
- * （规则在 40K token 外、执行点在眼前，与 read_streak 教训同构）。
- * 防线放写入路径：rewrite/append 落地后机器扫描——绑定区行可解析出
- * 「编号→桶名→标题」，标题中的资产核心词在正文出现但该编号从未被 @ 过
- * → 返回值警告。纯字符串匹配，零语义理解。 */
-interface RefBinding { no: number; bucket: string; title: string }
-function parseRefBindings(prompt: string): RefBinding[] {
-  const out: RefBinding[] = []
-  for (const line of prompt.split('\n')) {
-    if (/^图片\d+是首帧[：:]/.test(line)) continue
-    const m = line.match(/^图片(\d+)是(角色|道具|场景|参考图|风格)(?:（相似度\d+%）)?：(.+)$/)
-    if (m) out.push({ no: Number(m[1]), bucket: m[2], title: m[3].trim() })
-    else if (out.length > 0) break // 绑定区是头部连续块
-  }
-  return out
-}
-/** 标题 → 资产核心词（「角色定妆·程序员」→「程序员」；无分隔符时取整词去后缀）。
- *  附带尾部缩略变体（「智能手机」→「手机」、「扫地机器人」→「机器人」）——
- *  中文正文常缩略资产名，完整词匹配不到会漏检 */
-function assetKeywords(title: string): string[] {
-  const t = title.replace(/（相似度\d+%）/, '').trim()
-  const parts = t.split(/[·•\-—|:：\s]+/).filter((p) => p.length >= 2)
-  // 常见定妆后缀去噪（「程序员定妆」→「程序员」）
-  const kws = parts.map((p) => p.replace(/(定妆|定调|场景|风格|道具|角色)$/, '')).filter((p) => p.length >= 2)
-  const base = kws.length > 0 ? kws : (t.length >= 2 ? [t] : [])
-  // 尾部缩略变体：≥4 字的词补去头 2 字的形态（宁少勿滥——变体过多会误报）
-  const variants: string[] = []
-  for (const k of base) if (k.length >= 4) variants.push(k.slice(2))
-  return [...base, ...variants.filter((v) => v.length >= 2)]
-}
-/** 校验：video 节点 prompt 正文提及资产核心词但未 @ 对应编号 → 返回警告行 */
-function checkRefUsage(nodeType: string, prompt: string): string | null {
-  if (nodeType !== 'video') return null
-  const bindings = parseRefBindings(prompt)
-  if (bindings.length === 0) return null
-  const lines = prompt.split('\n')
-  const bodyStart = lines.findIndex((l) => !/^图片\d+是/.test(l) && !/^音频\d+[：:]/.test(l) && l.trim() !== '')
-  const body = bodyStart < 0 ? '' : lines.slice(bodyStart).join('\n')
-  if (!body) return null
-  const used = new Set<number>()
-  for (const m of body.matchAll(/@图片(\d+)/g)) used.add(Number(m[1]))
-  const missing: string[] = []
-  for (const b of bindings) {
-    if (used.has(b.no)) continue
-    // 标题核心词在正文出现（未 @ 也提了它）→ 漏引用
-    const hitKw = assetKeywords(b.title).find((kw) => body.includes(kw))
-    if (hitKw) missing.push(`@图片${b.no}（${b.bucket}「${b.title}」——正文出现「${hitKw}」但未引用）`)
-  }
-  if (missing.length === 0) return null
-  return `⚠ 引用纪律校验：以下参考图已在绑定区声明但正文从未 @——生成模型不会从绑定区自动注入，写的是自然语言描述就等于断了参考注入链路：\n${missing.map((s) => `  ${s}`).join('\n')}\n请用 canvas_update_node 的 rewrite_prompt 修正（正文所有资产位置用 @图片N 替换自然语言描述）`
-}
+/* @图片N 引用纪律防线（parseRefBindings/assetKeywords/checkRefUsage）已于
+ * 2026-11-05 按用户决策整体移除：该纪律仅适用于即梦/Seedance 官方 @图片N 语法，
+ * 对其他视频模型无效；且"绑定挂满每个镜头 + 正文提及关键词未 @ 即警告"的组合
+ * 对 AI 构成不可满足义务（伏笔绑定的角色本镜不出场是合理状态），实测引发连环
+ * 快照空转。@图片N 作为可选语法说明保留在提示词 L3（模型支持时可用，无校验）。 */
 
 /* ── P1-6 双管线合一（2026-10）：prompt 写入的共享实现 ──
  * canvas_update_node 与 canvas_batch_update 的写入语义（rewrite 校验、append
@@ -167,9 +118,9 @@ function resolvePromptUpdate(params: {
 /** 写后回读验证（2026-09-23 假阳性修复的统一版）：从 store 回读真实存储值——
  * ①存储值 ≠ 写入值时 ⚠ 提示（refLines 订阅等同步回写，以存储值为准报告）；
  * ②返回尾部 80 字切片（AI 从返回值直接确认写入效果，消除"写完拍快照复查"
- * 的动机，实测该复查一次 40K+）；③video 节点扫描 @图片N 引用纪律（警告
- * 驱动自纠，不拦截）。expectedPrompt 传 undefined 表示纯元数据更新（无尾部
- * 切片，仍做存量内容引用扫描）。 */
+ * 的动机，实测该复查一次 40K+）。expectedPrompt 传 undefined 表示纯元数据更新
+ * （无尾部切片）。（2026-11-05 用户定稿移除 @图片N 引用纪律扫描——该纪律仅
+ * 适用于即梦/Seedance 语法模型，且实测引发 AI 空转。） */
 function verifyPromptWrite(nodeId: string, expectedPrompt: string | undefined): { note: string; storedPrompt: string } {
   const snap = (canvasBridge as unknown as { getSnapshot?: () => { nodes?: Array<{ id: string; type?: string; data?: { prompt?: string } }> } | null }).getSnapshot?.()
   const hit = snap?.nodes?.find((n) => n.id === nodeId)
@@ -186,10 +137,6 @@ function verifyPromptWrite(nodeId: string, expectedPrompt: string | undefined): 
     if (!storedPrompt) finalPrompt = expectedPrompt // 极端时序回读为空 → 以写入值展示
     const tail = finalPrompt.slice(-80)
     note += `，prompt 尾部 80 字：「…${tail}」（回读自存储，无需快照复查）`
-  }
-  if (finalPrompt) {
-    const refWarn = checkRefUsage(hit?.type ?? '', finalPrompt)
-    if (refWarn) note += `\n${refWarn}`
   }
   return { note, storedPrompt: finalPrompt }
 }
@@ -238,11 +185,52 @@ export const CANVAS_TOOLS = [
   'canvas_batch_update',
   'canvas_delete_node',
   'canvas_connect',
+  'canvas_update_edge',
+  'canvas_disconnect',
   'canvas_execute',
+  'canvas_execute_node',
   'canvas_apply_template',
   'canvas_auto_layout',
   'canvas_script_to_storyboard',
 ] as const
+
+/** 2026-11-06：执行结果摘要——执行是 await 到跑完的，返回值直接附终态汇总
+ *  （AI 不必再拍快照确认；旧文案"已触发执行"诱发多余的轮询）。
+ *  口径：对本次执行的节点读终态 status/errorMessage，成功/失败分行，失败附原因。
+ *  未入摘要的 ID（执行中节点被用户删除等边缘情形）跳过不计。 */
+function summarizeExecution(ranIds: string[]): string {
+  if (ranIds.length === 0) return ''
+  const snap = canvasBridge.getSnapshot()
+  if (!snap) return ''
+  const byId = new Map(snap.nodes.map((n) => [n.id, n]))
+  const okList: string[] = []
+  const failList: string[] = []
+  for (const id of ranIds) {
+    const n = byId.get(id)
+    if (!n) continue
+    const title = String(n.title || id)
+    if (n.status === 'success') okList.push(`「${title}」`)
+    else {
+      const errMsg = typeof (n.data as Record<string, unknown> | undefined)?.errorMessage === 'string'
+        ? String((n.data as Record<string, unknown>).errorMessage).slice(0, 80)
+        : '未知原因'
+      failList.push(`「${title}」失败：${errMsg}`)
+    }
+  }
+  const parts: string[] = []
+  if (okList.length > 0) parts.push(`成功 ${okList.length} 个：${okList.join('、')}`)
+  if (failList.length > 0) parts.push(`失败 ${failList.length} 个：${failList.join('；')}`)
+  if (parts.length === 0) return '（无终态变化——节点可能均已复用既有输出未重跑）'
+  return parts.join('。')
+}
+
+/** A1（2026-11-04）：connectNodes 结构化结果 → err_code 映射（AI 按码走对恢复路径） */
+const CONNECT_ERR_MAP: Record<string, { code: ToolMeta['err_code']; hint: string }> = {
+  not_wf: { code: 'E_CONNECT_NOT_WF', hint: '只有工作流节点（wf）之间允许连线，且节点必须存在——请用 canvas_get_snapshot 确认节点 ID' },
+  shot_target: { code: 'E_CONNECT_SHOT_TARGET', hint: 'shot（镜头顺序）边只能连到 stitch 成片节点' },
+  shot_source: { code: 'E_CONNECT_SHOT_SOURCE', hint: 'shot（镜头顺序）边的源必须是 video 视频节点' },
+  error: { code: 'E_CONNECT', hint: '连线失败' },
+}
 
 /** 画布工作流组统一 handler：ctx 解构还原 executeOneInner 前言局部变量，case 体原样迁移 */
 export async function canvasHandler(ctx: ToolCtx): Promise<ToolResult> {
@@ -318,18 +306,9 @@ export async function canvasHandler(ctx: ToolCtx): Promise<ToolResult> {
         const idHint = detailCount === 0 && allIdList.length > 0
           ? `。全部节点 ID：[${allIdList.join(', ')}]——需查完整 prompt 时直接把上述 ID 传入 include_details 一次查齐（勿逐节点拍快照）`
           : ''
-        // P0 引用纪律校验（2026-09-23）：详情命中的 video 节点顺带校验 @图片N 使用——
-        // 审核抽查必拍快照，漏引用警告出现在 AI 眼前（覆盖 storyboard 落板后的
-        // 存量检查——绑定区由订阅异步写入，storyboard 返回时未就绪故不在彼处校验）
-        const refWarns: string[] = []
-        for (const n of snap.nodes) {
-          if (n.type !== 'video' || !detailIds.has(n.id)) continue
-          const p = typeof n.data?.prompt === 'string' ? n.data.prompt : ''
-          const w = checkRefUsage('video', p)
-          if (w) refWarns.push(`[${n.id}「${n.title}」] ${w}`)
-        }
-        const refWarnNote = refWarns.length > 0 ? `\n${refWarns.join('\n')}` : ''
-        return { tool, success: true, message: `画板快照：${nodeCount} 节点，${snap.edge_count} 连线${detailCount > 0 ? `（含 ${hitCount}/${detailCount} 个节点完整详情）` : '（精简模式：prompt 截断 200 字，需完整 prompt/模型配置时传 include_details）——截断是正常设计不是数据缺失：结构信息（节点/类型/状态）已完整，截断的只是 prompt 正文；需要全部节点详情时一次传齐 include_details，不要逐节点反复快照'}${missNote}${idHint}${refWarnNote}`, summary, data: makeMetaLine(snapMeta) + '\n' + JSON.stringify(body, null, 2) }
+        // 引用纪律校验已移除（2026-11-05 用户定稿）：@图片N 纪律仅适用于
+        // 即梦/Seedance 官方语法，对其他模型无效且实测引发 AI 空转
+        return { tool, success: true, message: `画板快照：${nodeCount} 节点，${snap.edge_count} 连线${detailCount > 0 ? `（含 ${hitCount}/${detailCount} 个节点完整详情）` : '（精简模式：prompt 截断 200 字，需完整 prompt/模型配置时传 include_details）——截断是正常设计不是数据缺失：结构信息（节点/类型/状态）已完整，截断的只是 prompt 正文；需要全部节点详情时一次传齐 include_details，不要逐节点反复快照'}${missNote}${idHint}`, summary, data: makeMetaLine(snapMeta) + '\n' + JSON.stringify(body, null, 2) }
       }
 
       case 'canvas_add_node': {
@@ -502,11 +481,60 @@ export async function canvasHandler(ctx: ToolCtx): Promise<ToolResult> {
         if (!canvasBridge.isReady()) {
           return canvasNotReadyResult(tool, summary)
         }
-        const nodeId = args.node_id as string
-        const ok = canvasBridge.deleteNode(nodeId)
-        if (!ok) return failResult({ tool, target: 'canvas', category: 'not_found', err_code: 'E_NODE_NOT_FOUND', message: `节点不存在: ${nodeId}`, summary })
-        const delMeta: ToolMeta = { tool, success: true, target: 'canvas', category: 'deleted', shown_chars: 0, shown_lines: 0, total: 0, has_more: false, next_offset: null, err_code: null }
-        return { tool, success: true, message: `已删除节点: ${nodeId}`, summary, data: makeMetaLine(delMeta) }
+        // 2026-11-06 批量删除：node_ids 数组一次删多个（单条 node_id 向后兼容）。
+        // 产物防线（A4）批量同款：任一目标含产物且未 confirm → 拦截并一次列明
+        // 全部含产物节点（AI 一次向用户转述，避免逐节点拦截 N 轮）
+        const batchNodeIds = args.node_ids as unknown as string[] | undefined
+        const nodeId = args.node_id as string | undefined
+        const ids = Array.isArray(batchNodeIds) && batchNodeIds.length > 0
+          ? batchNodeIds.map(String)
+          : nodeId ? [String(nodeId)] : []
+        if (ids.length === 0) {
+          return failResult({ tool, target: 'canvas', category: 'missing_arg', err_code: 'E_MISSING_ARG', message: '缺少 node_id 或 node_ids', summary })
+        }
+        const snap = canvasBridge.getSnapshot()
+        const byId = new Map((snap?.nodes ?? []).map((n) => [n.id, n]))
+        const missingNodes = ids.filter((id) => !byId.has(id))
+        const existing = ids.filter((id) => byId.has(id))
+        if (missingNodes.length === ids.length) {
+          return failResult({ tool, target: 'canvas', category: 'not_found', err_code: 'E_NODE_NOT_FOUND', message: `节点不存在: ${missingNodes.slice(0, 5).join('、')}${missingNodes.length > 5 ? ' 等' : ''}`, summary })
+        }
+        // 产物检测（A4 同款判据）
+        const withOutput = existing.filter((id) => {
+          const d = byId.get(id)?.data as Record<string, unknown> | undefined
+          return d?.status === 'success'
+            || (Array.isArray(d?.videoHistory) && (d?.videoHistory as unknown[]).length > 0)
+            || (Array.isArray(d?.imageOutputs) && (d?.imageOutputs as unknown[]).length > 0)
+        })
+        if (withOutput.length > 0 && args.confirm !== true) {
+          const names = withOutput.map((id) => `「${String((byId.get(id)?.data as Record<string, unknown>)?.title ?? id)}」`).join('、')
+          return failResult({
+            tool,
+            target: 'canvas',
+            category: 'conflict',
+            err_code: 'E_DELETE_CONFIRM',
+            message: `${withOutput.length} 个节点已有生成产物（视频/图片）：${names}——删除将移除画板引用与连线（磁盘文件保留）。**必须先向用户确认**（自然语言转述，说明哪些节点、含什么产物），用户同意后带 confirm: true 重发本调用；用户不同意则不要删。无产物节点无需确认`,
+            summary,
+          })
+        }
+        // 逐个删除（含产物已确认/无产物），收集结果行（batch_update 风格）
+        const lines: string[] = []
+        let okCount = 0
+        for (const id of existing) {
+          const title = String((byId.get(id)?.data as Record<string, unknown>)?.title ?? id)
+          if (canvasBridge.deleteNode(id)) {
+            okCount++
+            lines.push(`✅ 「${title}」`)
+          } else {
+            lines.push(`❌ ${id} 删除失败（节点不存在）`)
+          }
+        }
+        const delMeta: ToolMeta = { tool, success: okCount > 0, target: 'canvas', category: 'deleted', shown_chars: 0, shown_lines: 0, total: okCount, has_more: false, next_offset: null, err_code: okCount > 0 ? null : 'E_NODE_NOT_FOUND' }
+        const missNote = missingNodes.length > 0 ? `（${missingNodes.length} 个不存在已跳过: ${missingNodes.slice(0, 3).join('、')}）` : ''
+        const single = okCount === 1 && existing.length === 1
+          ? `已删除节点「${String((byId.get(existing[0])?.data as Record<string, unknown>)?.title ?? existing[0])}」（级联连线一并删除）`
+          : `已删除 ${okCount}/${ids.length} 个节点：\n${lines.join('\n')}`
+        return { tool, success: okCount > 0, message: `${single}${missNote}。画板上有「撤销」提示，磁盘产物文件保留`, summary, data: makeMetaLine(delMeta) }
       }
 
       case 'canvas_connect': {
@@ -515,43 +543,102 @@ export async function canvasHandler(ctx: ToolCtx): Promise<ToolResult> {
         }
         // 批量连线模式（edges 数组）：多连线场景一次调用完成——从根上规避
         // 并行发多个 canvas_connect 时厂商 FC 批量丢参（实测 12 连发全 {}）。
-        // edges 与单条 source_id/target_id 二选一，edges 优先
+        // edges 与单条 source_id/target_id 二选一，edges 优先。
+        // A1（2026-11-04）：结果结构化——每条带 fail_reason，AI 按细分码修正
+        // 参数（换目标节点/换边类型）而非笼统重试
         const batchEdges = args.edges as unknown as Array<{ source_id?: string; target_id?: string; edge_type?: CanvasEdgeType; weight?: number }> | undefined
         if (Array.isArray(batchEdges) && batchEdges.length > 0) {
-          const results: Array<{ source_id: string; target_id: string; edge_type: string; ok: boolean }> = []
+          const results: Array<{ source_id: string; target_id: string; edge_type: string; ok: boolean; fail_reason?: string }> = []
           let okCount = 0
           for (const e of batchEdges) {
             if (!e?.source_id || !e?.target_id) {
-              results.push({ source_id: String(e?.source_id ?? ''), target_id: String(e?.target_id ?? ''), edge_type: String(e?.edge_type ?? 'context'), ok: false })
+              results.push({ source_id: String(e?.source_id ?? ''), target_id: String(e?.target_id ?? ''), edge_type: String(e?.edge_type ?? 'context'), ok: false, fail_reason: 'not_wf' })
               continue
             }
             const w = typeof e.weight === 'number' ? e.weight : null
-            const ok = canvasBridge.connect(e.source_id, e.target_id, null, null, e.edge_type ?? null, w)
-            results.push({ source_id: e.source_id, target_id: e.target_id, edge_type: String(e?.edge_type ?? 'context'), ok })
-            if (ok) okCount++
+            const r = canvasBridge.connect(e.source_id, e.target_id, null, null, e.edge_type ?? null, w)
+            results.push({ source_id: e.source_id, target_id: e.target_id, edge_type: String(e?.edge_type ?? 'context'), ok: r.ok, ...(r.ok ? {} : { fail_reason: r.reason }) })
+            if (r.ok) okCount++
           }
           const failList = results.filter((r) => !r.ok)
           const batchConnMeta: ToolMeta = { tool, success: okCount > 0, target: 'canvas', category: 'modified', shown_chars: 0, shown_lines: 0, total: results.length, has_more: false, next_offset: null, err_code: null }
-          const desc = results.map((r) => `${r.source_id.slice(0, 12)}→${r.target_id.slice(0, 12)}(${r.edge_type})${r.ok ? '' : ' ✗'}`).join('、')
-          if (okCount === 0) return failResult({ tool, target: 'canvas', category: 'failed', err_code: 'E_CONNECT', message: `批量连线全部失败（${failList.length} 条）：节点 ID 不存在。请用 canvas_get_snapshot 确认节点 ID 后重试。失败明细：${desc.slice(0, 400)}`, summary })
-          return { tool, success: true, message: `批量连线完成：${okCount}/${results.length} 条成功${failList.length > 0 ? `，${failList.length} 条失败（节点不存在）：${desc.slice(0, 300)}` : ''}`, summary, data: makeMetaLine(batchConnMeta) + '\n' + JSON.stringify({ results }) }
+          const desc = results.map((r) => `${r.source_id.slice(0, 12)}→${r.target_id.slice(0, 12)}(${r.edge_type})${r.ok ? '' : ` ✗${r.fail_reason ? `[${r.fail_reason}]` : ''}`}`).join('、')
+          if (okCount === 0) {
+            const first = failList[0]
+            const m = first?.fail_reason ? CONNECT_ERR_MAP[first.fail_reason] : undefined
+            return failResult({ tool, target: 'canvas', category: 'failed', err_code: m?.code ?? 'E_CONNECT', message: `批量连线全部失败（${failList.length} 条）${m ? `：${m.hint}` : ''}。失败明细：${desc.slice(0, 400)}`, summary })
+          }
+          return { tool, success: true, message: `批量连线完成：${okCount}/${results.length} 条成功${failList.length > 0 ? `，${failList.length} 条失败：${desc.slice(0, 300)}` : ''}`, summary, data: makeMetaLine(batchConnMeta) + '\n' + JSON.stringify({ results }) }
         }
         // 单条连线模式（向后兼容）
         const sourceId = args.source_id as string
         const targetId = args.target_id as string
         const edgeType = (args.edge_type as CanvasEdgeType | undefined) ?? null
         const weight = typeof args.weight === 'number' ? args.weight : null
-        const ok = canvasBridge.connect(sourceId, targetId, null, null, edgeType, weight)
+        const r = canvasBridge.connect(sourceId, targetId, null, null, edgeType, weight)
         const edgeDesc = edgeType ? `${edgeType}${weight !== null ? `·${weight}` : ''}` : ''
-        if (!ok) return failResult({ tool, target: 'canvas', category: 'failed', err_code: 'E_CONNECT', message: `连线失败：${sourceId} → ${targetId}`, summary })
+        if (!r.ok) {
+          const m = r.reason ? CONNECT_ERR_MAP[r.reason] : undefined
+          return failResult({ tool, target: 'canvas', category: 'failed', err_code: m?.code ?? 'E_CONNECT', message: `连线失败（${sourceId} → ${targetId}）：${r.message ?? m?.hint ?? '未知原因'}`, summary })
+        }
         const connMeta: ToolMeta = { tool, success: true, target: 'canvas', category: 'modified', shown_chars: 0, shown_lines: 0, total: 0, has_more: false, next_offset: null, err_code: null }
-        return { tool, success: true, message: `已连线: ${sourceId} → ${targetId}${edgeDesc ? ` (${edgeDesc})` : ''}`, summary, data: makeMetaLine(connMeta) }
+        return { tool, success: true, message: `已连线: ${sourceId} → ${targetId}${edgeDesc ? ` (${edgeDesc})` : ''}${r.reason === 'dup' ? '（边已存在，幂等）' : ''}`, summary, data: makeMetaLine(connMeta) }
+      }
+
+      case 'canvas_update_edge': {
+        // A3（2026-11-04）：边属性更新——AI 修正边类型/权重（如 storyboard 铺板后
+        // 调整 scene 失配镜的参考类型）。校验与 UI 齿轮面板同源（updateEdgeData）
+        if (!canvasBridge.isReady()) {
+          return canvasNotReadyResult(tool, summary)
+        }
+        const edgeId = args.edge_id as string
+        if (!edgeId) return failResult({ tool, target: 'canvas', category: 'missing_arg', err_code: 'E_MISSING_ARG', message: '缺少 edge_id（从 canvas_get_snapshot 的 edges[].id 获取）', summary })
+        const edgeType = args.edge_type as CanvasEdgeType | undefined
+        const weight = typeof args.weight === 'number' ? args.weight : undefined
+        if (edgeType === undefined && weight === undefined) {
+          return failResult({ tool, target: 'canvas', category: 'invalid_arg', err_code: 'E_MISSING_ARG', message: '至少传 edge_type 或 weight 之一', summary })
+        }
+        const ok = canvasBridge.updateEdgeData(edgeId, { ...(edgeType !== undefined ? { edgeType } : {}), ...(weight !== undefined ? { weight } : {}) })
+        if (!ok) return failResult({ tool, target: 'canvas', category: 'not_found', err_code: 'E_EDGE_NOT_FOUND', message: `边不存在: ${edgeId}`, summary })
+        const ueMeta: ToolMeta = { tool, success: true, target: 'canvas', category: 'modified', shown_chars: 0, shown_lines: 0, total: 0, has_more: false, next_offset: null, err_code: null }
+        return { tool, success: true, message: `已更新边 ${edgeId}${edgeType !== undefined ? `（类型→${edgeType}）` : ''}${weight !== undefined ? `（权重→${weight}）` : ''}`, summary, data: makeMetaLine(ueMeta) }
+      }
+
+      case 'canvas_disconnect': {
+        // A3（2026-11-04）：删除边——AI 拆链（如换参考源后清旧边）。支持单条/批量
+        if (!canvasBridge.isReady()) {
+          return canvasNotReadyResult(tool, summary)
+        }
+        const batchIds = args.edge_ids as unknown as string[] | undefined
+        const single = args.edge_id as string | undefined
+        const ids = Array.isArray(batchIds) && batchIds.length > 0 ? batchIds.map(String) : single ? [String(single)] : []
+        if (ids.length === 0) return failResult({ tool, target: 'canvas', category: 'missing_arg', err_code: 'E_MISSING_ARG', message: '缺少 edge_id 或 edge_ids（从 canvas_get_snapshot 的 edges[].id 获取）', summary })
+        // 快照校验存在性（removeEdge 无返回值，边不存在静默）
+        const snap = canvasBridge.getSnapshot()
+        const existIds = new Set(snap?.edges.map((e) => e.id) ?? [])
+        const missing = ids.filter((id) => !existIds.has(id))
+        for (const id of ids) {
+          if (existIds.has(id)) canvasBridge.removeEdge(id)
+        }
+        if (missing.length === ids.length) {
+          return failResult({ tool, target: 'canvas', category: 'not_found', err_code: 'E_EDGE_NOT_FOUND', message: `边不存在: ${missing.join('、')}`, summary })
+        }
+        const dcMeta: ToolMeta = { tool, success: true, target: 'canvas', category: 'deleted', shown_chars: 0, shown_lines: 0, total: ids.length - missing.length, has_more: false, next_offset: null, err_code: null }
+        return { tool, success: true, message: `已删除 ${ids.length - missing.length} 条边${missing.length > 0 ? `（${missing.length} 条不存在已跳过: ${missing.slice(0, 3).join('、')}）` : ''}`, summary, data: makeMetaLine(dcMeta) }
       }
 
       case 'canvas_execute': {
         if (!canvasBridge.isReady()) {
           return canvasNotReadyResult(tool, summary)
         }
+        // 2026-11-06：执行是 await 到跑完的（runGraph 全程阻塞）——返回值直接附
+        // 结果摘要，AI 不必再拍快照确认（旧文案"已触发执行"在时序上撒谎：等了
+        // 几分钟却让 AI 以为还在跑，诱发多余的确认性快照轮询）。
+        // 摘要口径：执行前记下全部可执行节点 ID，执行后读终态汇总（成功/失败/失败原因）
+        const preSnap = canvasBridge.getSnapshot()
+        const ranIds = (preSnap?.nodes ?? [])
+          .filter((n) => n.type !== 'note')
+          .map((n) => n.id)
         const execResult = await canvasBridge.execute()
         if (!execResult.ok) {
           // P2-7：reason → err_code 精确映射——AI 据 err_code 走对恢复路径
@@ -577,7 +664,43 @@ export async function canvasHandler(ctx: ToolCtx): Promise<ToolResult> {
           })
         }
         const execMeta: ToolMeta = { tool, success: true, target: 'canvas', category: 'modified', shown_chars: 0, shown_lines: 0, total: 0, has_more: false, next_offset: null, err_code: null }
-        return { tool, success: true, message: '工作流已触发执行', summary, data: makeMetaLine(execMeta) }
+        const resultSummary = summarizeExecution(ranIds)
+        return { tool, success: true, message: `工作流执行完成。${resultSummary}。产物已写入项目 design/assets/ 目录；失败节点可 canvas_execute_node 单点重跑`, summary, data: makeMetaLine(execMeta) }
+      }
+
+      case 'canvas_execute_node': {
+        // A2（2026-11-04）：单节点执行——AI 单点重生成/重跑某镜头，不必全图执行。
+        // 复用手动生成按钮的 executeNode（闸门同款：busy/no_model/upstream_pending
+        // 等结构化原因），reason→err_code 映射与 canvas_execute 共用
+        if (!canvasBridge.isReady()) {
+          return canvasNotReadyResult(tool, summary)
+        }
+        const nodeId = args.node_id as string
+        if (!nodeId) return failResult({ tool, target: 'canvas', category: 'missing_arg', err_code: 'E_MISSING_ARG', message: '缺少 node_id', summary })
+        const execResult = await canvasBridge.executeNode(nodeId)
+        if (!execResult.ok) {
+          const reasonMap: Record<string, ToolMeta['err_code']> = {
+            cancelled: 'E_CANCELLED',
+            no_model: 'E_NO_MODEL',
+            not_ready: 'E_CANVAS_NOT_READY',
+            busy: 'E_BUSY',
+            no_project: 'E_NO_PROJECT',
+            upstream_pending: 'E_UPSTREAM_PENDING',
+            not_executable: 'E_NOT_EXECUTABLE',
+            error: 'E_EXEC_ERROR',
+          }
+          return failResult({
+            tool,
+            target: 'canvas',
+            category: 'failed',
+            err_code: reasonMap[execResult.reason] ?? 'E_UNKNOWN',
+            message: `节点 ${nodeId} 执行失败：${execResult.message}`,
+            summary,
+          })
+        }
+        const enMeta: ToolMeta = { tool, success: true, target: 'canvas', category: 'modified', shown_chars: 0, shown_lines: 0, total: 0, has_more: false, next_offset: null, err_code: null }
+        const nodeResultSummary = summarizeExecution([nodeId])
+        return { tool, success: true, message: `节点执行完成。${nodeResultSummary}`, summary, data: makeMetaLine(enMeta) }
       }
 
       case 'canvas_apply_template': {
@@ -586,7 +709,23 @@ export async function canvasHandler(ctx: ToolCtx): Promise<ToolResult> {
         }
         const graph = args.graph as unknown as { nodes: Array<{ id: string; type: string; data: Record<string, unknown>; position?: { x: number; y: number } }>; edges: Array<{ source: string; target: string }> }
         if (!graph?.nodes) return failResult({ tool, target: 'canvas', category: 'failed', err_code: 'E_TEMPLATE', message: '模板 graph 缺少 nodes', summary })
-        const idMap = canvasBridge.applyTemplate(graph)
+        // H（2026-11-04）：破坏性写入运行时防线——与 E_APPEND_ON_WRITTEN 同构的
+        // 确认-放行模式。画板已有 wf 节点且未传 confirm_clear → 拦截并说明后果；
+        // AI 确认用户意图（或画板为空）后重发带 confirm_clear: true 放行
+        const confirmClear = args.confirm_clear === true
+        const r = canvasBridge.applyTemplate(graph, confirmClear)
+        if (r && typeof r === 'object' && 'error' in r && (r as { error?: string }).error === 'E_APPLY_WILL_CLEAR') {
+          const wf = r as { error: string; node_count: number; titles: string[] }
+          return failResult({
+            tool,
+            target: 'canvas',
+            category: 'conflict',
+            err_code: 'E_APPLY_WILL_CLEAR',
+            message: `画板已有 ${wf.node_count} 个工作流节点（${wf.titles.join('、')}${wf.node_count > 3 ? ' 等' : ''}），apply_template 为替换语义——将清空全部现有节点再铺模板。**必须先向用户说明后果并获得明确同意**（用户回复确认替换/重新铺板）后，才可带 confirm_clear: true 重发；用户未同意时不得自行确认，改用 canvas_add_nodes 追加（不清画板）。不要向用户复述本报错原文，用自然语言转述`,
+            summary,
+          })
+        }
+        const idMap = r as Record<string, string>
         const tplMeta: ToolMeta = { tool, success: true, target: 'canvas', category: 'created', shown_chars: 0, shown_lines: 0, total: 0, has_more: false, next_offset: null, err_code: null }
         // P0 修复（2026-09 死循环根因）：铺板替换全部节点 ID（旧 ID 全部作废），
         // 旧实现只回「已应用模板：N 节点」——AI 后续 connect/update_node/snapshot
@@ -599,10 +738,15 @@ export async function canvasHandler(ctx: ToolCtx): Promise<ToolResult> {
         if (!canvasBridge.isReady()) {
           return canvasNotReadyResult(tool, summary)
         }
-        const ok = canvasBridge.autoLayout()
-        if (!ok) return failResult({ tool, target: 'canvas', category: 'failed', err_code: 'E_LAYOUT', message: '画板上没有可整理的工作流节点', summary })
-        const layMeta: ToolMeta = { tool, success: true, target: 'canvas', category: 'modified', shown_chars: 0, shown_lines: 0, total: 0, has_more: false, next_offset: null, err_code: null }
-        return { tool, success: true, message: '已按连线关系整理为分层布局（资产在左、下游逐层右排）', summary, data: makeMetaLine(layMeta) }
+        // G（2026-11-04）作用域：'all'（默认，旧行为）全图重排；'recent' 只重排
+        // 最近一批新增节点。提示词指引：画板上已有非本轮节点时必须传 recent，
+        // 防 AI 追加创作把用户手动微调过的布局整块拽走
+        const rawScope: unknown = args.scope
+        const scope: 'all' | 'recent' = rawScope === 'recent' ? 'recent' : 'all'
+        const count = canvasBridge.autoLayout(scope)
+        if (count === 0) return failResult({ tool, target: 'canvas', category: 'failed', err_code: 'E_LAYOUT', message: scope === 'recent' ? '最近一批新增节点已不在画板上（或没有可整理的新节点）——若要整理全部节点改传 scope:"all"' : '画板上没有可整理的工作流节点', summary })
+        const layMeta: ToolMeta = { tool, success: true, target: 'canvas', category: 'modified', shown_chars: 0, shown_lines: 0, total: count, has_more: false, next_offset: null, err_code: null }
+        return { tool, success: true, message: `已按连线关系整理为分层布局（${scope === 'recent' ? `仅最近一批新增的 ${count} 个节点，其余节点坐标未动` : `全部 ${count} 个节点`}；资产在左、下游逐层右排）`, summary, data: makeMetaLine(layMeta) }
       }
 
       case 'canvas_script_to_storyboard': {
@@ -683,18 +827,101 @@ export async function canvasHandler(ctx: ToolCtx): Promise<ToolResult> {
           const unanchoredScenes: number[] = []
           let propShotEdges = 0
           const typeTitle: Record<string, string> = { character: '角色定妆', scene: '场景定妆', prop: '道具定妆', style: '风格定调' }
+          // J（2026-11-04）锚点就近布局：定妆节点排在其锚定镜头的正左半列——
+          // 镜头 id → 位置（铺板后从 boardStore 读）；每个资产先收集锚定的镜头 y 群，
+          // 定妆 x = 镜头列 x - 180、y = 锚定镜头群纵向中点（多镜引用居中），
+          // 同镜头多个资产时按出现序 ±40px 递增偏移铺开。视觉分组即语义分组，
+          // 交叉线大幅下降（对齐方案 §7.5.2-J）
+          const shotPos = new Map<string, { x: number; y: number }>()
+          const snapNodes = canvasBridge.getSnapshot()?.nodes ?? []
+          for (const sn of snapNodes) {
+            if (ids.includes(sn.id) && sn.position) shotPos.set(sn.id, { x: sn.position.x, y: sn.position.y })
+          }
+          // 资产 → 锚定镜头群（先于建边收集：character/style 挂满每镜、
+          // scene 按 matchSceneAsset、prop 按出场名单——与下方建边同源判据）
+          const anchorsOf = new Map<string, string[]>() // assetKey → 镜头 id 列表
+          const addAnchor = (assetKey: string, shotId: string | undefined) => {
+            if (!shotId) return
+            const arr = anchorsOf.get(assetKey) ?? []
+            arr.push(shotId)
+            anchorsOf.set(assetKey, arr)
+          }
           if (validAssets.length > 0) {
-            // 基础资产（character/prop/style）先铺——场景定妆要引用它们
+            // scene 匹配器（与建边逻辑同源，提前定义共用）
+            const sceneAssetKeys = validAssets
+              .filter((a) => String(a.asset_type) === 'scene')
+              .map((a) => ({ key: String(a.name).trim(), full: `scene:${String(a.name).trim()}` }))
+            const matchSceneAssetKey = (sceneText: string): string | null => {
+              if (!sceneText) return null
+              const direct = sceneAssetKeys.find((se) => sceneText.includes(se.key) || se.key.includes(sceneText))
+              if (direct) return direct.full
+              const core = (s: string) => s.replace(/[（(].*?[)）]/g, '').replace(/[-—·，,。.\s]*(日|夜|内|外|景|定妆)$/g, '').trim()
+              const textCore = core(sceneText)
+              if (textCore.length < 2) return null
+              const hit = sceneAssetKeys.find((se) => {
+                const keyCore = core(se.key)
+                return keyCore.length >= 2 && (keyCore.includes(textCore.slice(0, 4)) || textCore.slice(0, 4).includes(keyCore.slice(0, 4)))
+                  || (keyCore.slice(0, 3) === textCore.slice(0, 3) && keyCore.slice(0, 3).length >= 2)
+              })
+              return hit?.full ?? null
+            }
+            shots.forEach((s, i) => {
+              const shotId = ids[i]
+              if (!shotId) return
+              for (const a of validAssets) {
+                const t = String(a.asset_type)
+                const key = `${t}:${String(a.name).trim()}`
+                if (t === 'character' || t === 'style') addAnchor(key, shotId)
+                else if (t === 'scene' && matchSceneAssetKey(String(s.scene_group ?? s.scene ?? '')) === key) addAnchor(key, shotId)
+                else if (t === 'prop' && (s.props ?? []).map((p) => String(p).trim()).includes(String(a.name).trim())) addAnchor(key, shotId)
+              }
+            })
+            // 锚点位置计算 + 铺建
             const ordered = [...validAssets].sort((a, b) =>
               (a.asset_type === 'scene' ? 1 : 0) - (b.asset_type === 'scene' ? 1 : 0),
             )
-            const assetNodes = ordered.map((a) => ({
+            const ASSET_W = 180 // 半列间距
+            const occupiedY = new Map<string, number[]>() // 镜头 x 桶 → 已占 y（多资产铺开防重叠）
+            const assetPositions = ordered.map((a) => {
+              const key = `${String(a.asset_type)}:${String(a.name).trim()}`
+              const anchors = (anchorsOf.get(key) ?? []).map((sid) => shotPos.get(sid)).filter(Boolean) as Array<{ x: number; y: number }>
+              let pos: { x: number; y: number }
+              if (anchors.length > 0) {
+                const anchorX = Math.min(...anchors.map((p) => p.x))
+                const midY = anchors.length === 1 ? anchors[0].y : (Math.min(...anchors.map((p) => p.y)) + Math.max(...anchors.map((p) => p.y))) / 2
+                const bucket = `${anchorX - ASSET_W}`
+                const used = occupiedY.get(bucket) ?? []
+                let y = midY
+                let guard = 0
+                while (used.some((u) => Math.abs(u - y) < 260) && guard < 20) {
+                  y += 280
+                  guard++
+                }
+                used.push(y)
+                occupiedY.set(bucket, used)
+                pos = { x: anchorX - ASSET_W, y }
+              } else {
+                // 无锚点（scene 失配等）：落在镜头群正上方的资产半列一排（视觉上"未接线资产"）
+                const minX = shotPos.size > 0
+                  ? Math.min(...[...shotPos.values()].map((p) => p.x)) - ASSET_W
+                  : 0
+                const bucket = `orphan:${minX}`
+                const used = occupiedY.get(bucket) ?? []
+                let y = -300 - used.length * 280
+                used.push(y)
+                occupiedY.set(bucket, used)
+                pos = { x: minX, y }
+              }
+              return pos
+            })
+            const assetNodes = ordered.map((a, i) => ({
               type: 'image' as CanvasNodeType,
               data: {
                 title: `${typeTitle[String(a.asset_type)]}·${String(a.name).slice(0, 20)}`,
                 prompt: '',  // 骨架先建，prompt 走 append_prompt 分段
                 aspectRatio: a.asset_type === 'scene' ? '16:9' : '1:1',
               },
+              position: assetPositions[i],
             }))
             const assetIds = canvasBridge.addNodes(assetNodes, false)
             ordered.forEach((a, i) => {
@@ -719,7 +946,7 @@ export async function canvasHandler(ctx: ToolCtx): Promise<ToolResult> {
                 }
               }
             }
-            // 资产→镜头边：character/style 挂满每个镜头（L2 身份锚挂满原则）；
+            // 资产→镜头边：character/style 挂满每个镜头（工具默认铺边，锁一致参考）；
             // scene 按场次名匹配挂到同场镜头；prop 按镜头 props 字段挂出场道具。
             // 2026-09 连线完整性修复：旧实现只连 character/style/prop→场景——
             // scene 失配静默丢失、prop→镜头无数据可连，资产成"画板孤岛"
@@ -785,7 +1012,7 @@ export async function canvasHandler(ctx: ToolCtx): Promise<ToolResult> {
           const sceneMissNote = unanchoredScenes.length > 0
             ? `。⚠ ${unanchoredScenes.length} 个镜头未匹配到场景资产（shot_id：${unanchoredScenes.slice(0, 8).join('、')}${unanchoredScenes.length > 8 ? ' 等' : ''}）——scene 边缺失，需按场景名手动 canvas_connect 补连（场景资产 ID 见 asset_nodes）`
             : ''
-          const detail = `已解析 ${shots.length} 个镜头（预计成片约 ${Math.round(totalDur)} 秒），创建 ${ids.length} 个视频镜头节点（每镜 ${Math.round(maxShotSec * 0.6)}-${maxShotSec}s，含 shotIndex/shotGroup）${assetSummary}${sceneMissNote}${charCount > 0 ? `，锁定 ${charCount} 个角色资产` : ''}。后续步骤：①补连续性锚——本工具不自动连 continuity，需按物理连续判据补：**相邻镜头同场景即连**（scene 相同 = 同空间时间无缝，多机位切换/切掉无关时间不算断点；时空断点不连），用 canvas_connect 的 edges 数组一次批量连齐（source/target 用本返回 data 里的 ids）；②审核抽查（2-3 个代表镜头：首镜 + duration 最长镜 + scene 失配镜如有）——后端生成时已按六段结构/风格链/时长约束强制，**无需逐镜普查**；抽查一次 canvas_get_snapshot 传 include_details（ID 直接用本返回 data 里的 ids + asset_nodes），与本次修改任务无关的镜头不要查询；③storyboard 已为每个节点写入完整 prompt——**用户要求换模板/改写时用顶层 rewrite_prompt 整体替换**（一次调用 = 清空+写入，不触发 append 防线；不要用 data.prompt——嵌套长文本是转义劣化重灾区），仅追加新段落才用 append_prompt（300+ 字节点首次需 confirm_append，确认后免拦）；④添加 stitch 成片节点，全部镜头 shot 边连入；⑤canvas_auto_layout 整理；⑥向用户确认后 canvas_execute`
+          const detail = `已解析 ${shots.length} 个镜头（预计成片约 ${Math.round(totalDur)} 秒），创建 ${ids.length} 个视频镜头节点（每镜 ${Math.round(maxShotSec * 0.6)}-${maxShotSec}s，含 shotIndex/shotGroup）${assetSummary}${sceneMissNote}${charCount > 0 ? `，锁定 ${charCount} 个角色资产` : ''}。后续步骤：①补连续性锚——本工具不自动连 continuity，相邻镜头需要首帧无缝衔接时（同空间时间连续）用 canvas_connect 的 edges 数组一次批量连齐（source/target 用本返回 data 里的 ids）；②审核建议（按需抽查代表镜头：首镜 + duration 最长镜 + scene 失配镜如有）——一次 canvas_get_snapshot 传 include_details（ID 直接用本返回 data 里的 ids + asset_nodes），与本次修改任务无关的镜头不要查询；③storyboard 已为每个节点写入完整 prompt——**用户要求换模板/改写时用顶层 rewrite_prompt 整体替换**（一次调用 = 清空+写入，不触发 append 防线；不要用 data.prompt——嵌套长文本是转义劣化重灾区），仅追加新段落才用 append_prompt（300+ 字节点首次需 confirm_append，确认后免拦）；④添加 stitch 成片节点，全部镜头 shot 边连入；⑤canvas_auto_layout 整理；⑥向用户确认后 canvas_execute`
           return { tool, success: true, message: detail, summary, data: makeMetaLine(sbMeta) + '\n' + JSON.stringify({ ids, asset_nodes: Object.fromEntries(assetIdMap), shot_count: shots.length, character_assets: charAssets, total_duration_sec: Math.round(totalDur) }) }
         } catch (e) {
           return failResult({ tool, target: 'canvas', category: 'error', err_code: 'E_LLM_PARSE', message: `脚本解析异常: ${e instanceof Error ? e.message : String(e)}`, summary })

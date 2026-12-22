@@ -1017,7 +1017,7 @@ export function getToolsSchema(mode?: 'work' | 'code' | 'design' | 'canvas'): To
         '- audio: { title, prompt, modelId }\n' +
         '- stitch: { title, transition(cut|fade 硬切/叠化0.3s), colorMatch(统一调色开关) } —— 成片节点：接收视频镜头（shot 边连入），按 (shotGroup, shotIndex) 排序串接成片，不调模型\n' +
         'modelId 请勿传入（AI 无法获知有效模型 id，传入会触发自动校验丢弃）。系统会自动选择该类型默认模型（stitch 不需要模型）。返回新节点 ID。\n' +
-        '**video 节点 prompt 必须写导演式结构化分镜脚本（禁止一句话场景描述！）**，六段结构（绑定区之外）：【资产图】上游图身份映射（正文用@图片N引用）→【全局画面风格】风格链+技术约束+光照+皮肤材质+音轨规则（"讲中文，自然口型精准同步；无自动字幕、无BGM，有与动作匹配的音效；每次原文发声仅一次"）+一致性禁令与负面清单（禁分身/镜像复制/重影拖尾/重复脸部/穿模/水印）→【环境与氛围】本段剧情摘要+照明+情绪→【角色站位关系及物理障碍物描述】空间几何：固定位置+摄影机位与轴线+障碍物方位+移动路径（不穿桌不穿人）→【出场人物】登记表每人一行"角色名：入场时机｜首次使用子镜NN｜外观锚定｜本段任务"（群像单列）→【子镜NN】时间轴精确0.1秒各子镜无缝衔接，每子镜七字段：运镜动机/结束落点/构图（开镜静态）/画面进程/表演与互动/声音与台词（配音指令：角色｜声线｜情绪｜重音｜约X字/秒 +【台词】…："逐字台词"）。**层次口径**：一个 video 节点 = 一个视频段 = 一次生成（duration 按所配模型能力，当前默认 4~15s，创建时必显式传，不传默认 5 秒）。**拆分原则（按总时长分流）**：叙事总时长 ≤ 单段模型上限 → 1 个节点 duration=总时长，全部内容用【子镜NN】时间轴表达；总时长超过上限 → 按上限整除分段；仅跨大场景（实景转场/跨天跨地）才提前断段。**子镜时间轴硬约束：所有子镜时长相加之和 = 节点 duration**（写完核对）。短镜头（≤2s）可精简子镜字段，但【资产图】【全局画面风格】负面清单不可省。image 节点 prompt 也要含风格链前缀与具体视觉细节（景别/光影/构图），不要只写主体。',
+        'video prompt 怎么写由你根据任务决定（简洁一两段 / 用户模板 / 时间轴式分镜皆可）——仅两条硬约束：①若用【子镜NN】时间轴写法，各子镜时长相加必须=节点 duration；②台词从剧本逐字搬运不概括。image 节点 prompt 建议含具体视觉细节（景别/光影/构图）。',
       parameters: {
         type: 'object',
         properties: {
@@ -1030,7 +1030,7 @@ export function getToolsSchema(mode?: 'work' | 'code' | 'design' | 'canvas'): To
     },
     {
       name: 'canvas_add_nodes',
-      description: '批量向工作流画板添加多个节点（复数版，适合从镜头表/分镜脚本一次生成多节点）。**长度红线（工具链物理约束，违反必失败）**：节点 prompt ≤600 字**直接随本工具传入**（大部分定妆图 prompt 300-600 字，直接传即可，不要留空再补写）；单批含 ≤600 字 prompt 的节点每批 ≤3 个（超出分多批）。>600 字的长 prompt 禁止放入本工具——先建骨架（prompt 留空），建完后用 canvas_update_node 的 append_prompt 分段填入（每次 ≤800 字，**多个节点的 append_prompt 分段可在同一回复里并行批量发出，每轮 3-5 个**）。nodes 数组每项含 type 和可选 data/position。auto_layout 默认 true（网格自动布局，无需指定 position）。**每个节点的 data.title 必填且语义明确**（如"杜甫定妆""分镜1·月下吟诗"）——返回值含 {id, title, type} 映射表，后续 canvas_connect 按此映射用标题对应的 id 连线，不靠记忆对位。**video 节点的 prompt 必须按 canvas_add_node 中说明的导演式六段分镜脚本编写**（【资产图】/【全局画面风格】/【环境与氛围】/【角色站位及物理障碍物】/【出场人物】/【子镜NN】七字段），禁止一句话场景描述。**添加完节点必须逐条 canvas_connect**（角色→分镜 character、场景→分镜 scene、风格→分镜 style、道具→分镜 prop、道具→场景 prop（场景含该道具时）、镜头→成片 stitch、相邻分镜间按物理连续判据连 continuity——同空间+时间无缝即连（多机位切换/切掉无关时间不算断点），时空断点不连），不连线的资产节点不会注入下游。',
+      description: '批量向工作流画板添加多个节点（复数版，适合从镜头表/分镜脚本一次生成多节点）。**长度红线（工具链物理约束，违反必失败）**：节点 prompt ≤600 字**直接随本工具传入**（大部分定妆图 prompt 300-600 字，直接传即可，不要留空再补写）；单批含 ≤600 字 prompt 的节点每批 ≤3 个（超出分多批）。>600 字的长 prompt 禁止放入本工具——先建骨架（prompt 留空），建完后用 canvas_update_node 的 append_prompt 分段填入（每次 ≤800 字，**多个节点的 append_prompt 分段可在同一回复里并行批量发出，每轮 3-5 个**）。nodes 数组每项含 type 和可选 data/position。auto_layout 默认 true（网格自动布局，无需指定 position）。**每个节点的 data.title 必填且语义明确**（如"杜甫定妆""分镜1·月下吟诗"）——返回值含 {id, title, type} 映射表，后续 canvas_connect 按此映射用标题对应的 id 连线，不靠记忆对位。video prompt 写法自选（同 canvas_add_node 的说明）。**添加完节点按需 canvas_connect**（角色→分镜 character、场景→分镜 scene、风格→分镜 style、道具→分镜 prop、镜头→成片 stitch、相邻分镜需要首帧衔接时连 continuity）——不连线的资产节点不会注入下游。',
       parameters: {
         type: 'object',
         properties: {
@@ -1094,16 +1094,20 @@ export function getToolsSchema(mode?: 'work' | 'code' | 'design' | 'canvas'): To
     },
     {
       name: 'canvas_delete_node',
-      description: '删除指定节点（同时清理关联的连线）。',
+      description: '删除节点（同时清理关联的连线；画板出「撤销」提示，磁盘产物文件保留）。支持单个（node_id）或批量（node_ids 数组，删多个时必用批量——一次传完，禁止并行发多个调用）。**删除已有生成产物的节点（视频/图片已生成）会先被 E_DELETE_CONFIRM 拦截**（批量模式一次列明全部含产物节点）：此时用自然语言向用户确认（说明哪些节点、含什么产物），用户同意后带 confirm: true 重发；不同意则不删。无产物节点直接删除。',
       parameters: {
         type: 'object',
-        properties: { node_id: { type: 'string', description: '要删除的节点 ID' } },
-        required: ['node_id'],
+        properties: {
+          node_id: { type: 'string', description: '要删除的节点 ID（单条模式）' },
+          node_ids: { type: 'array', items: { type: 'string', description: '节点 ID' }, description: '批量删除模式：一次传多个节点 ID（推荐，删多个时必用）' },
+          confirm: { type: 'boolean', description: '确认删除含产物的节点——仅在用户已明确同意后传 true（E_DELETE_CONFIRM 拦截后的重发凭证）' },
+        },
+        required: [],
       },
     },
     {
       name: 'canvas_connect',
-      description: '连接节点（建立链注入关系：上游节点输出注入下游节点）。这是保持角色/风格一致性的关键——把参考图节点连到下游生成节点。edge_type 决定注入哪个参考槽：character=角色参考(对标--cref，保持人物一致) / style=风格参考(对标--sref，保持画风一致) / reference=通用参考图(图生图/局部重绘底图) / shot=镜头顺序(成片时间轴，表达"谁在谁后面播"，不注入参考；**源必须是 video 节点、目标必须是 stitch 成片节点**，违反将被校验拒绝；成片节点按 shotIndex 排序串接) / context=上下文注入(默认，文本/通用)。weight 0-100 控制参考影响强度(对标--cw/--sw)，默认 100。连线后系统自动在下游媒体节点 prompt **开头**写入绑定区（「图片1是角色：{标题}」，对标即梦/Seedance 官方 @图片N 语法），下游正文用 @图片1 引用该图；删线自动重算。例如把人物图节点以 character 类型连到图生图节点，可保持角色一致。\n**批量连线（推荐）**：需要连多条线时传 edges 数组（如把角色/风格定妆图连到每个分镜），**必须用 edges 一次传完——禁止在一次回复中并行发多个 canvas_connect 调用**（并行工具调用的参数会在传输中丢失，实测 12 连发全部丢失参数）。',
+      description: '连接节点（建立链注入关系：上游节点输出注入下游节点）。这是保持角色/风格一致性的关键——把参考图节点连到下游生成节点。edge_type 决定注入哪个参考槽：character=角色参考(保持人物一致) / style=风格参考(保持画风一致) / reference=通用参考图(图生图/局部重绘底图) / shot=镜头顺序(成片时间轴，表达"谁在谁后面播"，不注入参考；**源必须是 video 节点、目标必须是 stitch 成片节点**，违反将被校验拒绝；成片节点按 shotIndex 排序串接) / context=上下文注入(默认，文本/通用)。weight 0-100 控制参考影响强度，默认 100。连线后系统自动在下游媒体节点 prompt **开头**写入绑定区（如「图片1是角色：{标题}」，标注各参考图编号与语义；部分视频模型如即梦/Seedance 支持正文用 @图片N 引用，模型不支持时用自然语言描述即可）；删线自动重算。例如把人物图节点以 character 类型连到图生图节点，可保持角色一致。\n**批量连线（推荐）**：需要连多条线时传 edges 数组（如把角色/风格定妆图连到每个分镜），**必须用 edges 一次传完——禁止在一次回复中并行发多个 canvas_connect 调用**（并行工具调用的参数会在传输中丢失，实测 12 连发全部丢失参数）。',
       parameters: {
         type: 'object',
         properties: {
@@ -1131,12 +1135,46 @@ export function getToolsSchema(mode?: 'work' | 'code' | 'design' | 'canvas'): To
     },
     {
       name: 'canvas_execute',
-      description: '执行工作流画板。按拓扑分层执行：同层并行、层间等待（上游全部完成才执行下游）；上游失败的节点其下游自动跳过并报错。已有输出的上游节点不会重复执行，只执行目标节点。模型无需手动配置——节点未显式指定 modelId 时系统自动使用该类型的默认模型。**铺板完成后必须先征得用户确认（"执行"）才调用本工具**——除非用户明确说了"直接生成/不用确认"。',
+      description: '执行工作流画板（阻塞至执行完成，返回值直接含各节点成败结果——无需再拍快照确认）。按拓扑分层执行：同层并行、层间等待（上游全部完成才执行下游）；上游失败的节点其下游自动跳过并报错。已有输出的上游节点不会重复执行，只执行目标节点。模型无需手动配置——节点未显式指定 modelId 时系统自动使用该类型的默认模型。视频生成为长耗时任务（单镜数十秒到数分钟），本调用会等待全部完成才返回。**铺板完成后必须先征得用户确认（"执行"）才调用本工具**——除非用户明确说了"直接生成/不用确认"。',
       parameters: { type: 'object', properties: {}, required: [] },
     },
     {
+      name: 'canvas_execute_node',
+      description: '执行单个节点（单点重生成/重跑某镜头，不必全图执行；阻塞至完成，返回值直接含成败结果——无需再拍快照确认）。上游参考未完成时会弹确认窗给用户：用户确认则连带执行未完成上游（拓扑顺序自动排队，已完成的跳过）后跑本节点，取消则返回 cancelled。其余闸门同手动生成按钮：busy(执行中稍候)/no_model(未配模型) 结构化返回。适合场景：改了某镜头 prompt 后只重跑该镜头、上游定妆图重新生成后重跑直接下游。上游注入解析与全图执行一致。',
+      parameters: {
+        type: 'object',
+        properties: { node_id: { type: 'string', description: '要执行的节点 ID' } },
+        required: ['node_id'],
+      },
+    },
+    {
+      name: 'canvas_update_edge',
+      description: '更新连线属性（边类型/权重）。适合场景：storyboard 铺板后发现某条参考边类型不对（如该连 scene 的连成了 reference）、调整参考强度 weight。edge_id 从 canvas_get_snapshot 返回的 edges[].id 获取（快照每条边含 id）。校验与画板边齿轮面板同源（shot 边两端类型铁律不可绕过）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          edge_id: { type: 'string', description: '边 ID（从 canvas_get_snapshot 的 edges[].id 获取）' },
+          edge_type: { type: 'string', enum: ['character', 'style', 'scene', 'prop', 'reference', 'continuity', 'context', 'shot'], description: '新边类型：character=角色参考 / style=风格参考 / scene=场景参考 / prop=道具参考 / reference=通用参考图 / continuity=连续性锚定 / shot=镜头顺序 / context=上下文注入' },
+          weight: { type: 'number', description: '新权重 0-100' },
+        },
+        required: ['edge_id'],
+      },
+    },
+    {
+      name: 'canvas_disconnect',
+      description: '删除连线（拆链）。适合场景：换参考源后清掉旧边、误连后移除。edge_id 从 canvas_get_snapshot 返回的 edges[].id 获取；支持单条（edge_id）或批量（edge_ids 数组，推荐批量一次传完）。删线后系统自动重算下游节点 prompt 的绑定区。',
+      parameters: {
+        type: 'object',
+        properties: {
+          edge_id: { type: 'string', description: '要删除的边 ID（单条模式）' },
+          edge_ids: { type: 'array', items: { type: 'string', description: '边 ID' }, description: '批量删除模式：一次传多条边 ID（推荐）' },
+        },
+        required: [],
+      },
+    },
+    {
       name: 'canvas_apply_template',
-      description: '应用工作流模板（预设的节点+连线结构）。graph 含 nodes 和 edges。用于快速搭建漫剧/短剧/电商等常见工作流，推荐用它在一次调用中铺出「资产定妆图 + 分镜视频 + 全部连线」的完整工作流。布局为拓扑分层：资产定妆图一列在左、分镜按连线方向逐层右排、同层纵向对齐——无需为节点指定 position。edges 每条可指定 edge_type 决定参考槽类型（仅当 source 为 image 节点时生效，决定边从哪个颜色的参考手柄出来）。\n**复用已保存的工作流**：用户说"用之前的工作流/复用上次的结构"时，工作流可能已收起为目录里的 .zyflow 文件——read_file 读取该 JSON（结构即 {version, nodes, edges}），把 nodes/edges 原样传给本工具即可铺开（节点 data 含 prompt/duration/shotIndex 等完整配置，可铺开后再 canvas_update_node 改内容）。',
+      description: '应用工作流图结构（nodes + edges 一次铺全）。graph 含 nodes 和 edges。用于快速搭建工作流：一次调用铺出「资产定妆图 + 分镜视频 + 全部连线」的完整结构。布局为拓扑分层：资产定妆图一列在左、分镜按连线方向逐层右排、同层纵向对齐——无需为节点指定 position。edges 每条可指定 edge_type 决定参考槽类型（仅当 source 为 image 节点时生效，决定边从哪个颜色的参考手柄出来）。\n**替换语义防线**：本工具会**清空画板上全部现有工作流节点**再铺结构——画板已有节点且未传 confirm_clear 时返回 E_APPLY_WILL_CLEAR 拦截（不破坏画板）。用户明确要求替换/重新铺板时才带 confirm_clear: true 重发；用户想与现有画板并存时改用 canvas_add_nodes（追加语义，不清画板）。\n**复用已保存的工作流**：用户说"用之前的工作流/复用上次的结构"时，工作流可能已收起为目录里的 .zyflow 文件——read_file 读取该 JSON（结构即 {version, nodes, edges}），把 nodes/edges 原样传给本工具即可铺开（节点 data 含 prompt/duration/shotIndex 等完整配置，可铺开后再 canvas_update_node 改内容）。',
       parameters: {
         type: 'object',
         properties: {
@@ -1161,18 +1199,25 @@ export function getToolsSchema(mode?: 'work' | 'code' | 'design' | 'canvas'): To
               },
             },
           },
+          confirm_clear: { type: 'boolean', description: '确认清空画板现有节点（替换语义）。**只能在你已向用户说明"将清空画板现有 N 个节点"并获得用户明确同意后**才传 true——画板已有工作流节点时首次调用会被 E_APPLY_WILL_CLEAR 拦截，拦截后先征询用户，同意才带此参数重发；不同意改用 canvas_add_nodes。空画板无需此参数' },
         },
         required: ['graph'],
       },
     },
     {
       name: 'canvas_auto_layout',
-      description: '一键整理画板布局：把画板上所有工作流节点按当前连线关系重排为拓扑分层布局——资产定妆图（无上游）一列在左、分镜等下游节点按连线方向逐层右排、同层纵向对齐。canvas_add_node 逐个添加的节点会堆叠在视口中心，连线完成后必须调用此工具整理布局。canvas_apply_template 已内置自动布局，无需再调。',
-      parameters: { type: 'object', properties: {}, required: [] },
+      description: '一键整理画板布局：把工作流节点按当前连线关系重排为拓扑分层布局——资产定妆图（无上游）一列在左、分镜等下游节点按连线方向逐层右排、同层纵向对齐。**作用域（重要）**：默认 scope=all 全图重排；**画板上已有非本轮创建的节点时必须传 scope=recent**——只重排你最近一批新增的节点（其余节点坐标零变化，保护用户手动调整过的布局）。仅当画板内容全部是本轮所建（无用户旧布局可破坏）才用 all。canvas_apply_template 已内置自动布局，无需再调。',
+      parameters: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', enum: ['all', 'recent'], description: '布局作用域：all=全图重排（默认）；recent=只重排最近一批新增节点，其余节点不动——画板已有旧节点时必传 recent' },
+        },
+        required: [],
+      },
     },
     {
       name: 'canvas_script_to_storyboard',
-      description: '脚本转画布：输入一段剧本文本，后端 LLM 自动完成全部编排——①拆分结构化镜头表（场景/景别运镜/角色/对白/导演式 prompt，每镜含出场道具 props 名单）；②解析资产定妆表（每个角色/场景/道具的定妆图 prompt，场景含道具依赖）。前端据此一次铺完：video 镜头节点（duration 按默认视频模型单镜上限自动设定，含 shotIndex/shotGroup）+ 定妆图 image 节点（角色/场景/道具/风格）+ 参考边（**自动连**：character/style 挂满每个镜头、scene 按场次名匹配挂边、prop 按镜头 props 名单挂出场道具、道具→场景 prop 边锁道具外观；scene 失配的镜头会在返回中列明需手动补连）。**审核指引（抽查，禁止逐镜普查）**：后端生成时已按六段结构/风格链/时长约束强制——返回后只需抽查 2-3 个代表镜头（首镜 + duration 最长镜 + scene 失配镜如有），调用 canvas_get_snapshot 一次并传 include_details——**ID 无需另外获取，直接用本工具返回值 data 里的 ids（全部镜头）与 asset_nodes（全部定妆）的值**——与本次修改任务无关的镜头不要查询（每次快照全量重读上下文，实测连环查烧 24 万 token）。**模板改写（首选通道）**：用户要求自定义模板时，**在调用本工具时就把完整模板传给 prompt_template 参数**——后端直接按模板生成全部镜头 prompt，一步到位；**不要**先生成六段结构再逐节点改写（两阶段写入 = 每节点 3-4 轮工具调用，实测烧 45 万 token）。用户模板在手且要改写既有节点时才走 canvas_update_node 的 rewrite_prompt。镜头数由剧本总时长自动估算。返回节点 ID 映射（ids 镜头 / asset_nodes 定妆）。**返回后必做——补连续性锚**：本工具不自动连 continuity，按物理连续判据补：相邻镜头同场景即连（scene 相同 = 同空间时间无缝，多机位切换/切掉无关时间不算断点；时空断点不连），用 canvas_connect 的 edges 数组一次批量连齐。',
+      description: '脚本转画布：输入一段剧本文本，后端 LLM 自动完成全部编排——①拆分结构化镜头表（场景/景别运镜/角色/对白/分镜 prompt，每镜含出场道具 props 名单）；②解析资产定妆表（每个角色/场景/道具的定妆图 prompt，场景含道具依赖）。前端据此一次铺完：video 镜头节点（duration 按默认视频模型单镜上限自动设定，含 shotIndex/shotGroup）+ 定妆图 image 节点（角色/场景/道具/风格）+ 参考边（**自动连**：character/style 挂满每个镜头、scene 按场次名匹配挂边、prop 按镜头 props 名单挂出场道具、道具→场景 prop 边锁道具外观；scene 失配的镜头会在返回中列明需手动补连）。**审核建议**：返回后按需抽查代表镜头（如首镜 + duration 最长镜 + scene 失配镜），一次 canvas_get_snapshot 传 include_details——**ID 直接用本工具返回值 data 里的 ids（全部镜头）与 asset_nodes（全部定妆）**——与当前任务无关的镜头不必查询（每次快照全量返回，连环查成本高）。**自定义模板**：用户要求特定模板/格式时，调用本工具时直接把完整模板传给 prompt_template 参数——后端按模板生成全部镜头 prompt，一步到位。镜头数由剧本总时长自动估算。返回节点 ID 映射（ids 镜头 / asset_nodes 定妆）。**连续性锚**：本工具不自动连 continuity——相邻镜头需要首帧无缝衔接时（同空间时间连续），用 canvas_connect 的 edges 数组批量连。',
       parameters: {
         type: 'object',
         properties: {
@@ -1180,7 +1225,7 @@ export function getToolsSchema(mode?: 'work' | 'code' | 'design' | 'canvas'): To
           style: { type: 'string', description: '画面风格（如：短剧/动漫/写实/电商），默认短剧', enum: ['短剧', '动漫', '写实', '电商'] },
           shot_count: { type: 'number', description: '目标镜头数（可选，不传则按剧本总时长自动估算：总时长 ÷ 单镜时长）' },
           character_lock: { type: 'boolean', description: '是否启用角色锁定（自动匹配/创建角色资产，保持人物一致性），默认 true' },
-          prompt_template: { type: 'string', description: '用户自定义 prompt 模板（可选，≤3000 字）。用户给出模板/格式要求时必传——后端 LLM 按此模板生成全部镜头 prompt（覆盖默认导演式六段结构），一步到位免改写。模板中段落名（如【标题】【全局画面风格】）按用户原样保留，剧本内容按模板结构填充' },
+          prompt_template: { type: 'string', description: '用户自定义 prompt 模板（可选，≤3000 字）。用户给出模板/格式要求时必传——后端 LLM 按此模板生成全部镜头 prompt（覆盖默认写法），一步到位免改写。模板中段落名（如【标题】【全局画面风格】）按用户原样保留，剧本内容按模板结构填充' },
         },
         required: ['script'],
       },

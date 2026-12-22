@@ -23,6 +23,10 @@ let getMainWindow: () => BrowserWindow | null = () => null
 const IGNORE_DIRS = new Set([
   'dist', 'build', '.next', '.nuxt',
   'target', '.cache', '__pycache__', '.venv', 'venv',
+  // 2026-11-04 产物清理回收站（方案 §6.2）：ProjectTree「清理未引用产物」把孤儿
+  // 文件移入 design/.trash/——目录树不展示（回收站应低调；需要找回走资源管理器），
+  // watcher 同步静音（防清理批移动触发树刷新噪音）
+  '.trash',
 ])
 /** 最大递归深度。
  *  P2 修复（2026-10）：20→6。旧深度对 monorepo/深层 src 结构是串行 readdir
@@ -295,12 +299,20 @@ export function registerFsIpc(getWin: () => BrowserWindow | null): void {
     }
   })
 
+  /** P1 修复（2026-11-11）：.ps1/.bat/.cmd 写 UTF-8 BOM——PowerShell 5.1 对无 BOM
+   * 文件按 ANSI（中文系统 GBK）解码，中文注释/字符串乱码甚至吞行尾换行致变量静默
+   * 变 null；cmd.exe 同理只认 BOM 标记的 UTF-8。其余扩展名维持无 BOM（跨平台工具
+   * 惯例：JSON/YAML/源码带 BOM 反而破坏 shebang 与哈希） */
+  function needsWindowsBom(relPath: string): boolean {
+    return /\.(ps1|bat|cmd)$/i.test(relPath)
+  }
+
   /** 写入文件（自动创建父目录） */
   ipcMain.handle('fs:writeFile', async (_event, rootPath: string, relPath: string, content: string) => {
     const fullPath = await resolveProjectPath(rootPath, relPath)
     if (!fullPath) throw new Error('E_PATHS_FORMAT: 路径超出项目根目录')
     await fsp.mkdir(path.dirname(fullPath), { recursive: true })
-    await fsp.writeFile(fullPath, content, 'utf-8')
+    await fsp.writeFile(fullPath, needsWindowsBom(relPath) ? '\ufeff' + content : content, 'utf-8')
   })
 
   /** 写入二进制文件（base64 编码，用于 Excel/Word 等办公文档编辑保存） */
@@ -311,12 +323,12 @@ export function registerFsIpc(getWin: () => BrowserWindow | null): void {
     await fsp.writeFile(fullPath, Buffer.from(base64, 'base64'))
   })
 
-  /** 创建文件 */
+  /** 创建文件（.ps1/.bat/.cmd 写 BOM，同 fs:writeFile） */
   ipcMain.handle('fs:createFile', async (_event, rootPath: string, relPath: string, content = '') => {
     const fullPath = await resolveProjectPath(rootPath, relPath)
     if (!fullPath) throw new Error('E_PATHS_FORMAT: 路径超出项目根目录')
     await fsp.mkdir(path.dirname(fullPath), { recursive: true })
-    await fsp.writeFile(fullPath, content, 'utf-8')
+    await fsp.writeFile(fullPath, needsWindowsBom(relPath) ? '\ufeff' + content : content, 'utf-8')
   })
 
   /** 删除文件 */

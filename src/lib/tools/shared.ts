@@ -64,7 +64,7 @@ export interface ToolMeta {
   /** 作用目标：create_file/edit_file/delete_file/read_file=文件路径；run_command=命令；list_directory=目录路径 */
   target: string
   /** 结果分类码（事实型，不枚举所有可能，避免漂移） */
-  category: 'created' | 'edited' | 'deleted' | 'read' | 'listed' | 'ran' | 'rejected' | 'pending' | 'missing_arg' | 'not_found' | 'not_supported' | 'duplicate' | 'error' | 'invalid_path' | 'invalid_arg' | 'viewed' | 'modified' | 'failed' | 'browser' | 'diff'
+  category: 'created' | 'edited' | 'deleted' | 'read' | 'listed' | 'ran' | 'rejected' | 'pending' | 'missing_arg' | 'not_found' | 'not_supported' | 'duplicate' | 'error' | 'invalid_path' | 'invalid_arg' | 'viewed' | 'modified' | 'failed' | 'conflict' | 'browser' | 'diff'
   /** 相关字符规模（文件读写/列表返回：字符数；命令：stdout+stderr 总字符），未知 0 */
   shown_chars: number
   /** 相关总行数（文件：返回内容行数；目录：条目数；命令：stdout+stderr 合计行数），未知 0 */
@@ -120,6 +120,9 @@ export interface ToolMeta {
     | 'E_WAIT_TIMEOUT'
     // P1 修复（2026-09）：MCP 远程结果超 8000 字符被截断（success=true 但尾部丢弃，模型据此缩小查询范围）
     | 'E_MCP_TRUNCATED'
+    // P0 修复（2026-11-11）：MCP server 响应 content 为空且无结构化字段——不再静默
+    // 包装成"成功但空"，模型可据此检查 server 日志/上游 token/网络后重试
+    | 'E_MCP_EMPTY_RESULT'
     // 双写防线（2026-09）：canvas_update_node append_prompt 落在已有 300+ 字 prompt 上
     // 被拦截（AI 需确认追加意图或改用 rewrite_prompt 覆盖）
     | 'E_APPEND_ON_WRITTEN'
@@ -131,6 +134,14 @@ export interface ToolMeta {
     // P1-C（2026-09）：canvas_batch_update 批次超限（>8）/ 全部失败
     | 'E_BATCH_TOO_LARGE'
     | 'E_BATCH_ALL_FAILED'
+    // A1/A3/H（2026-11-04）：connect 失败原因细分 / 边不存在 / apply_template 清画板防线
+    | 'E_CONNECT_NOT_WF'
+    | 'E_CONNECT_SHOT_TARGET'
+    | 'E_CONNECT_SHOT_SOURCE'
+    | 'E_EDGE_NOT_FOUND'
+    | 'E_APPLY_WILL_CLEAR'
+    // A4 补强（2026-11-04）：AI 删除含产物节点需用户确认
+    | 'E_DELETE_CONFIRM'
     | null
   /** 扩展字段（各工具按需附加） */
   ext?: Record<string, unknown>
@@ -249,7 +260,10 @@ export function failResult(params: {
 export function stripAnsiCodes(text: string): string {
   // eslint-disable-next-line no-control-regex
   return text
-    .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')     // CSI 序列（颜色、光标等）
+    // CSI 序列（颜色、光标等）。参数字符类含 ?（P3 修复 2026-11-11）：
+    // DECSET/DECRST 私有模式序列（\x1b[?25h 光标恢复、\x1b[?1049h 备屏切换）
+    // 的中间字节是 ?，此前缺漏致转义序列泄漏进模型结果
+    .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '')
     .replace(/\x1b\][^\x07]*\x07/g, '')         // OSC 序列（终端标题等）
     .replace(/\x1b[()][AB012]/g, '')             // 字符集切换
     .replace(/\r\n/g, '\n')                      // Windows CRLF → LF
