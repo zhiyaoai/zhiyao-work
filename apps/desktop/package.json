@@ -1,0 +1,208 @@
+{
+  "name": "zywork",
+  "private": true,
+  "version": "1.1.2",
+  "type": "module",
+  "description": "ZyWork - 轻量级 AI 原生一体化工作台",
+  "author": "ZyWork",
+  "main": "dist-electron/main.mjs",
+  "scripts": {
+    "dev": "vite",
+    "dev:electron": "vite build && node scripts/build-electron.mjs && electron .",
+    "dev:hot": "node scripts/dev-hot.mjs",
+    "build": "tsc -b && vite build",
+    "build:electron": "node scripts/patch-node-pty.mjs && tsc -b && vite build && node scripts/build-electron.mjs",
+    "postinstall": "node scripts/patch-node-pty.mjs",
+    "dist": "npm run build:electron && electron-builder",
+    "dist:win": "npm run build:electron && electron-builder --win --x64",
+    "dist:mac": "npm run build:electron && electron-builder --mac --x64 --arm64",
+    "dist:linux": "npm run build:electron && electron-builder --linux --x64",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@codemirror/autocomplete": "^6.18.0",
+    "@codemirror/commands": "^6.6.0",
+    "@codemirror/lang-cpp": "^6.0.2",
+    "@codemirror/lang-css": "^6.3.0",
+    "@codemirror/lang-html": "^6.4.9",
+    "@codemirror/lang-java": "^6.0.1",
+    "@codemirror/lang-javascript": "^6.2.2",
+    "@codemirror/lang-json": "^6.0.1",
+    "@codemirror/lang-markdown": "^6.3.0",
+    "@codemirror/lang-python": "^6.1.6",
+    "@codemirror/lang-rust": "^6.0.1",
+    "@codemirror/language": "^6.10.0",
+    "@codemirror/search": "^6.5.6",
+    "@codemirror/state": "^6.4.1",
+    "@codemirror/view": "6.38.6",
+    "@replit/codemirror-minimap": "^0.5.2",
+    "@univerjs/presets": "^0.25.1",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/addon-web-links": "^0.11.0",
+    "@xterm/xterm": "^5.5.0",
+    "@xyflow/react": "^12.11.3",
+    "chokidar": "^3.6.0",
+    "cmdk": "^1.1.1",
+    "docx": "^9.7.1",
+    "electron-updater": "^6.8.11",
+    "ffmpeg-static": "^5.3.0",
+    "fuse.js": "^7.5.0",
+    "js-tiktoken": "^1.0.21",
+    "jszip": "^3.10.1",
+    "lucide-react": "^0.453.0",
+    "markmap-view": "^0.18.12",
+    "node-pty": "^1.1.0",
+    "pdfjs-dist": "^4.10.38",
+    "pptxgenjs": "^4.0.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "thememirror": "^2.0.1",
+    "xlsx": "^0.18.5",
+    "zustand": "^5.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-basic-ssl": "^1.2.0",
+    "@vitejs/plugin-react": "^4.3.3",
+    "autoprefixer": "^10.4.20",
+    "cross-env": "^10.1.0",
+    "electron": "^43.3.0",
+    "electron-builder": "^26.15.3",
+    "esbuild": "^0.28.2",
+    "postcss": "^8.4.47",
+    "tailwindcss": "^3.4.14",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.10",
+    "vitest": "^3.2.7"
+  },
+  "overrides": {
+    "@codemirror/view": "6.38.6",
+    "@codemirror/lint": "6.8.5"
+  },
+  "build": {
+    "appId": "studio.zywork.app",
+    "productName": "ZyWork",
+    "directories": {
+      "output": "release"
+    },
+    "icon": "build/logo.png",
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "node_modules/node-pty/**/*",
+      "node_modules/electron-updater/**/*",
+      "node_modules/builder-util-runtime/**/*",
+      "node_modules/fs-extra/**/*",
+      "node_modules/graceful-fs/**/*",
+      "node_modules/jsonfile/**/*",
+      "node_modules/universalify/**/*",
+      "node_modules/js-yaml/**/*",
+      "node_modules/argparse/**/*",
+      "node_modules/lazy-val/**/*",
+      "node_modules/lodash.escaperegexp/**/*",
+      "node_modules/lodash.isequal/**/*",
+      "node_modules/sax/**/*",
+      "node_modules/semver/**/*",
+      "node_modules/tiny-typed-emitter/**/*",
+      "!node_modules/**/{CHANGELOG.md,README.md,readme.md,*.d.ts,*.map,tsconfig.json,.github,LICENSE}*"
+    ],
+    "asarUnpack": [
+      "node_modules/node-pty"
+    ],
+    "extraResources": [
+      {
+        "from": "node_modules/ffmpeg-static/ffmpeg.exe",
+        "to": "ffmpeg/ffmpeg.exe"
+      },
+      {
+        "from": "node_modules/ffmpeg-static/ffmpeg",
+        "to": "ffmpeg/ffmpeg"
+      }
+    ],
+    "npmRebuild": false,
+    "buildDependenciesFromSource": false,
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "ZyWork-${version}-win-${arch}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "ZyWork",
+      "artifactName": "ZyWork-${version}-win-${arch}-setup.${ext}"
+    },
+    "portable": {
+      "artifactName": "ZyWork-${version}-win-${arch}-portable.${ext}"
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "artifactName": "ZyWork-${version}-mac-${arch}.${ext}",
+      "category": "public.app-category.developer-tools"
+    },
+    "dmg": {
+      "title": "${productName} ${version}",
+      "contents": [
+        {
+          "x": 130,
+          "y": 220
+        },
+        {
+          "x": 410,
+          "y": 220,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ]
+    },
+    "linux": {
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "ZyWork-${version}-linux-${arch}.${ext}",
+      "category": "Development",
+      "maintainer": "ZyWork"
+    }
+  },
+  "allowScripts": {
+    "ffmpeg-static@5.3.0": true
+  }
+}

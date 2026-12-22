@@ -1,0 +1,398 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  /* ============================================================
+     主题 CSS 变量定义
+     切换主题时 applyTheme() 设置 body[data-theme]，
+     此处按主题覆盖变量，Tailwind 配置引用这些变量实现全局换色。
+     变量值为 "R G B" 格式（空格分隔），便于透明度写法 rgb(var(--x) / 0.5)
+
+     设计原则：
+     - accent 系列固定为紫色（ZyWork 品牌色），所有主题保持一致，不随主题变
+     - 仅背景、文字、边框的明度层次随主题切换
+     - 每个主题保证文字与背景对比度 ≥ 7:1（清晰易读）
+     ============================================================ */
+
+  /* 强调色（紫色系）——所有主题统一，不随主题变化 */
+  :root {
+    --zy-accent: 139 92 246;
+    --zy-accent-soft: 124 76 224;
+    --zy-accent-2: 167 139 250;
+    --zy-green: 63 185 80;
+    --zy-warning: 210 153 34;
+    --zy-danger: 248 81 73;
+    --zy-cyan: 57 197 207;
+    --zy-blue: 59 130 246;
+    --zy-purple: 139 92 246;
+  }
+
+  /* 默认 / 夜间（ZyWork Dark · 2026-10 中性色对齐 Arco Design Dark 规范）
+     Arco Dark 中性色板映射：
+     - text-1 #F7F8FA（正文）/ text-2 #C9CDD4（次级）/ text-3 #86909C（辅助）/ text-4 #4E5969（禁用）
+     - bg-1 #17171A（最深底）/ bg-2 #232324（面板）/ bg-3 #2A2A2B（浮层/抬升）
+     - border-2 rgba(255,255,255,.08)≈#313234 / border-1 rgba(255,255,255,.04)≈#27282A
+     字号/字重规范：12/14 正文、500 标题、400 正文（Arco 字阶） */
+  :root,
+  body[data-theme="zycode-dark"] {
+    /* 顶栏渐变起点透明度（demo .hdr-grad-a：暗 .72 / 亮 .78） */
+    --hdr-grad-a: .72;
+    --zy-bg: 23 23 26;           /* #17171A Arco bg-1（chrome/画布底） */
+    --zy-bg-soft: 35 35 36;      /* #232324 Arco bg-2（面板/侧栏/浮卡） */
+    --zy-bg-elev: 42 42 43;      /* #2A2A2B Arco bg-3（抬升层/hover 块） */
+    /* 悬停块色（Arco fill-2 语义：白 10% 叠加，类内用 /10 控制）：chip/按钮 hover */
+    --zy-elev-hover: 255 255 255;
+    --zy-border: 49 50 52;       /* #313234 ≈ Arco border-2 */
+    --zy-border-soft: 39 40 42;  /* #27282A ≈ Arco border-1 */
+    --zy-text: 247 248 250;      /* #F7F8FA Arco text-1 */
+    --zy-text-soft: 201 205 212; /* #C9CDD4 Arco text-2 */
+    --zy-text-dim: 134 144 156;  /* #86909C Arco text-3 */
+  }
+
+  /* 日间（2026-10 中性色对齐 Arco Design Light 规范）
+     Arco Light 中性色板映射：
+     - text-1 #1D2129 / text-2 #4E5969 / text-3 #86909C / text-4 #C9CDD4
+     - fill-1 #F7F8FA（页面底）/ fill-2 #F2F3F5（卡片底）/ fill-3 #E5E6EB（组件底）
+     - border-1 #E5E6EB / border-2 #C9CDD4
+     accent 保持 ZyWork 紫不变（品牌色不随规范换） */
+  body[data-theme="github-light"] {
+    color-scheme: light;
+    --hdr-grad-a: .78;
+    --zy-bg: 242 243 245;        /* #F2F3F5 Arco fill-2（画布底，P5 反馈#3 从 fill-1 加深一档防过白） */
+    --zy-bg-soft: 247 248 250;   /* #F7F8FA Arco fill-1（面板/侧栏/浮卡——比画布亮一档成"卡片"） */
+    --zy-bg-elev: 255 255 255;   /* #FFFFFF 白卡（抬升层/hover 块，最亮） */
+    /* 悬停块色（Arco fill-3 语义：深色叠加，类内用 /10 控制） */
+    --zy-elev-hover: 29 33 41;
+    --zy-border: 201 205 212;    /* #C9CDD4 Arco border-2（次分割线） */
+    --zy-border-soft: 229 230 235; /* #E5E6EB Arco border-1（主分割线，浅色） */
+    --zy-text: 29 33 41;         /* #1D2129 Arco text-1 */
+    --zy-text-soft: 78 89 105;   /* #4E5969 Arco text-2 */
+    --zy-text-dim: 134 144 156;  /* #86909C Arco text-3 */
+    /* accent：ZyWork 品牌紫 --brand #4B3FE3（soft=hover 深紫 #3D33C9，accent2=渐变伴色 #7C5CF0） */
+    --zy-accent: 75 63 227;
+    --zy-accent-soft: 61 51 201;
+    --zy-accent-2: 124 92 240;
+    /* 浅色下彩色文本加深（Arco 色板对应档，均 ≥ 4.5:1）：
+       green #00B42A→深档、warning #FF7D00→深档、danger #F53F3F→深档、cyan #14C9C9→深档 */
+    --zy-green: 0 143 70;       /* #008F46，命令行/成功文本 */
+    --zy-warning: 197 108 0;    /* #C56C00，警告文本 */
+    --zy-danger: 224 32 64;     /* #E02040，错误文本 */
+    --zy-cyan: 12 128 144;      /* #0C8090，信息文本 */
+    --zy-blue: 37 99 235;        /* #2563eb，蓝色文本/边框 */
+    --zy-purple: 75 63 227;     /* #4B3FE3，紫色文本/徽章 */
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+  }
+
+  body {
+    @apply bg-zy-bg text-zy-text font-sans antialiased;
+    overflow: hidden;
+    user-select: none;
+    /* 主题切换平滑过渡（对标 Trae/VSCode） */
+    transition: background-color 0.2s ease, color 0.2s ease;
+  }
+
+  /* 滚动条统一样式（对标现代化 UI：细且半透明，悬停加深） */
+
+  /* 画板圆点网格（React Flow Background）：fill 必须走 CSS——
+     SVG fill attribute 不解析 var()（Chrome），CSS 规则里有效且随主题切换 */
+  .react-flow__background circle {
+    fill: rgb(var(--zy-border));
+  }
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    @apply bg-zy-border-soft rounded-full;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    @apply bg-zy-text-dim;
+  }
+
+  /* 文本可选择区域 */
+  .selectable {
+    user-select: text;
+  }
+
+  /* 拖线期间全画板禁选文本（易用性#2）：React Flow 连接拖拽走 HTML5 事件链，
+     浏览器 mousedown 后的移动会对卡片/消息文本启动原生划选——脏且拖完残留高亮。
+     BoardCanvas 在 onConnectStart/End 之间挂 wf-connecting 类，整体压掉 */
+  .wf-connecting,
+  .wf-connecting * {
+    user-select: none !important;
+    -webkit-user-select: none !important;
+  }
+
+  /* 手柄热区扩大（易用性 2026-09）：image/video 右侧语义手柄视觉仅 8px，
+     精确点击困难。视觉不变，::before 伪元素把命中区扩到 22×22（外扩 7px），
+     pointer-events 交给伪元素接管（本体不扩大不遮挡相邻手柄视觉） */
+  .wf-handle-hit::before {
+    content: '';
+    position: absolute;
+    inset: -7px;
+    border-radius: 9999px;
+  }
+
+  /* 手柄常驻（2026-11-06 用户定稿）：全部语义手柄恒显恒可点——原展开型
+     （style/scene/prop/reference 的 hover/选中渐显）已按用户反馈"不要悬停展示"移除 */
+
+  /* 画板连线（易用性 2026-09）：默认实线变细 1.4px；悬停极光流动动效——
+     用双描边实现：底层静态轨道（边色 45% 透明）+ 上层流动光束（strokeDasharray
+     小段 + animation dash 偏移，速度渐进），flow-highlight 仅悬停边挂载（React Flow
+     selected/hover 由交互式 BaseEdge 的 interactionWidth 捕获，onEdgeClick 选中态
+     同样高亮——上下游关系一眼可辨） */
+  .wf-edge-flow {
+    stroke-dasharray: 3 9;
+    animation: wf-edge-dash 0.9s linear infinite;
+    filter: drop-shadow(0 0 3px currentColor);
+  }
+  @keyframes wf-edge-dash {
+    to { stroke-dashoffset: -12; }
+  }
+
+  /* 镜N 徽标编辑框：隐藏 number 原生 spinner（上下箭头）——徽标空间小，
+     spinner 挤压数字且点击区域小；方向键/直接输入即可改值 */
+  .shot-badge-input::-webkit-outer-spin-button,
+  .shot-badge-input::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+  .shot-badge-input {
+    -moz-appearance: textfield;
+    appearance: textfield;
+  }
+
+  /* 全局键盘焦点环（对标 Trae/VSCode：键盘可达性）
+     :focus-visible 仅在键盘导航时触发，鼠标点击不弹出 ring */
+  :focus-visible {
+    outline: 2px solid rgb(var(--zy-accent));
+    outline-offset: 2px;
+    border-radius: 2px;
+  }
+  :focus:not(:focus-visible) {
+    outline: none;
+  }
+  button:focus-visible,
+  a:focus-visible,
+  [role='button']:focus-visible,
+  [tabindex]:focus-visible {
+    outline-offset: 1px;
+  }
+}
+
+@layer components {
+  .btn {
+    @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-sm rounded-md transition-all duration-150 ease-zy disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.97];
+  }
+  .btn-primary {
+    @apply btn bg-zy-accent hover:bg-zy-accent-soft text-white shadow-sm shadow-zy-accent/20;
+  }
+  .btn-ghost {
+    @apply btn hover:bg-zy-bg-elev text-zy-text-soft hover:text-zy-text;
+  }
+  .input {
+    @apply w-full bg-zy-bg-elev border border-zy-border rounded-md px-3 py-2 text-sm text-zy-text placeholder-zy-text-dim focus:outline-none focus:border-zy-accent transition-colors duration-150;
+  }
+  /* 设置弹窗内表单控件统一样式（与 .input 一致，便于语义化复用） */
+  .settings-input {
+    @apply w-full bg-zy-bg-elev border border-zy-border-soft rounded-md px-3 py-2 text-sm text-zy-text placeholder-zy-text-dim focus:outline-none focus:border-zy-accent transition-colors duration-150;
+  }
+  /* 工作流节点属性面板表单控件（紧凑型，适配窄面板） */
+  .prop-input {
+    @apply w-full bg-zy-bg-elev border border-zy-border-soft rounded px-2 py-1 text-xs text-zy-text placeholder-zy-text-dim focus:outline-none focus:border-zy-accent transition-colors duration-150;
+  }
+}
+
+@layer utilities {
+  /* 弹窗/面板内的更纤细滚动条（覆盖全局 6px 默认，用于列表/树） */
+  .thin-scrollbar::-webkit-scrollbar {
+    width: 4px;
+    height: 4px;
+  }
+  .thin-scrollbar::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .thin-scrollbar::-webkit-scrollbar-thumb {
+    @apply bg-zy-border-soft rounded-full;
+  }
+  .thin-scrollbar::-webkit-scrollbar-thumb:hover {
+    @apply bg-zy-text-dim;
+  }
+
+  /* 拖拽分隔条时禁用面板宽度过渡，避免逐帧 transition 造成的卡顿延迟 */
+  .zy-resizing .zy-panel {
+    transition: none !important;
+  }
+}
+
+/* xterm.js 终端样式 */
+.xterm {
+  padding: 8px 12px;
+  height: 100%;
+}
+.xterm-viewport {
+  background-color: transparent !important;
+}
+
+/* CodeMirror 编辑器样式覆盖 */
+.cm-editor {
+  height: 100%;
+  background: transparent !important;
+}
+.cm-editor.cm-focused {
+  outline: none !important;
+}
+.cm-scroller {
+  font-family: 'JetBrains Mono', Consolas, Menlo, monospace !important;
+  font-size: 13px;
+}
+
+/* 动画 */
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+.animate-pulse-dot {
+  animation: pulse-dot 1.4s ease-in-out infinite;
+}
+
+/* AI 流式光标 */
+@keyframes cursor-blink {
+  0%, 50% { opacity: 1; }
+  51%, 100% { opacity: 0; }
+}
+.animate-cursor-blink {
+  animation: cursor-blink 1s step-end infinite;
+}
+
+/* AI 思考动画（三点跳动） */
+@keyframes bounce-dot {
+  0%, 80%, 100% { transform: translateY(0); opacity: 0.4; }
+  40% { transform: translateY(-4px); opacity: 1; }
+}
+.animate-bounce-dot {
+  animation: bounce-dot 1.2s ease-in-out infinite;
+}
+
+/* 消息淡入动画（AI 对话消息出现时） */
+@keyframes fade-in-up {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.animate-fade-in-up {
+  animation: fade-in-up 0.2s ease-out;
+}
+
+/* 面板淡入动画（弹窗、横幅） */
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.animate-fade-in {
+  animation: fade-in 0.15s ease-out;
+}
+
+/* 横幅滑入动画 */
+@keyframes slide-down {
+  from { opacity: 0; transform: translateY(-100%); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.animate-slide-down {
+  animation: slide-down 0.2s ease-out;
+}
+
+/* 挂件气泡：弹窗从挂件位置膨胀展开（transform-origin 指向挂件中心） */
+@keyframes bubble-pop {
+  0% { opacity: 0; transform: scale(0.15); }
+  65% { opacity: 1; transform: scale(1.03); }
+  100% { opacity: 1; transform: scale(1); }
+}
+.animate-bubble-pop {
+  animation: bubble-pop 0.26s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+/* 挂件气泡：弹窗收缩回挂件位置 */
+@keyframes bubble-shrink {
+  0% { opacity: 1; transform: scale(1); }
+  100% { opacity: 0; transform: scale(0.15); }
+}
+.animate-bubble-shrink {
+  animation: bubble-shrink 0.22s cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+/* 挂件球重现：气泡回弹 */
+@keyframes widget-bounce-in {
+  0% { opacity: 0; transform: scale(0.3); }
+  70% { opacity: 1; transform: scale(1.12); }
+  100% { opacity: 1; transform: scale(1); }
+}
+.animate-widget-bounce-in {
+  animation: widget-bounce-in 0.32s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+/* Modal 弹出（对标 Arco Modal：遮罩淡入 + 内容缩放进入） */
+@keyframes modal-pop {
+  from { opacity: 0; transform: scale(0.97) translateY(-8px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+.animate-modal-pop {
+  animation: modal-pop 0.18s cubic-bezier(0.3, 1.1, 0.5, 1);
+}
+
+/* 遮罩淡入 */
+@keyframes overlay-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.animate-overlay-fade-in {
+  animation: overlay-fade-in 0.15s ease-out;
+}
+
+/* 目录新文件 flash（C1 完成四联动：新落盘条目高亮提示，对齐 PRD §5.6 flash 动画） */
+@keyframes file-flash {
+  0% { background: rgb(var(--zy-accent) / 0.18); }
+  100% { background: transparent; }
+}
+.animate-file-flash {
+  animation: file-flash 1.2s ease-out;
+}
+
+/* 画板节点生成中：外框呼吸（border 亮度脉动）+ 标题栏下方流动进度线 */
+@keyframes board-generating {
+  0%, 100% { border-color: rgb(var(--zy-accent) / 0.45); }
+  50% { border-color: rgb(var(--zy-accent)); }
+}
+.animate-board-generating {
+  animation: board-generating 1.6s ease-in-out infinite;
+}
+@keyframes board-generating-flow {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+.board-generating-bar {
+  animation: board-generating-flow 1.6s linear infinite;
+}
+
+/* 浏览器节点 AI 动作状态条的呼吸点（P1 感知+动作闭环可视化） */
+@keyframes board-ai-pulse-keyframes {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.25; }
+}
+.board-ai-pulse {
+  animation: board-ai-pulse-keyframes 1.4s ease-in-out infinite;
+}
