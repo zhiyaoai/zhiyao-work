@@ -1,7 +1,7 @@
 # ZyWork（旧版）
 
 > 这是 ZyWork 的**旧版**代码，对应 2026-11 的 1.x 系列。
-> 新版（`zywork-next`）是一次架构重写，两者不共享代码。
+> 新版（[`zhiyao-code`](https://github.com/18835508637/zhiyao-code)）是一次架构重写，两者不共享代码。
 
 **可运营的 AI 工作台：画板即工作台，办公 / 编程 / 媒体工作流一体。**
 
@@ -108,7 +108,7 @@ Electron 桌面端 + FastAPI 后端 + Vue 管理后台 + CLI 的完整四件套�
 ## 仓库结构
 
 ```
-zywork-legacy/
+zhiyao-work/
 ├── apps/
 │   ├── desktop/     # 桌面端：Electron 43 + React 19 + Vite 5
 │   ├── server/      # 后端：FastAPI + SQLAlchemy（异步）
