@@ -1,4 +1,4 @@
-"""ZyWork Server 应用包。
+"""Zhiyao Work Server 应用包。
 
 此模块初始化 FastAPI 应用相关的子模块。
 """

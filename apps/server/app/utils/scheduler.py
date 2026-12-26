@@ -191,19 +191,19 @@ def _send_recall_email(
 
     邮件内容包含专属兑换码，引导流失用户回访兑换积分。
     """
-    subject = "ZyWork 想你了 - 专属积分礼包已到账"
+    subject = "Zhiyao Work 想你了 - 专属积分礼包已到账"
     body = (
         f"Hi，好久不见！\n\n"
         f"我们为您准备了一份专属回归礼包：兑换码 {code}\n"
-        f"凭此兑换码可在 ZyWork 兑换 {_CHURN_RECALL_CREDITS} 积分，"
+        f"凭此兑换码可在 Zhiyao Work 兑换 {_CHURN_RECALL_CREDITS} 积分，"
         f"有效期 {_CHURN_RECALL_VALID_DAYS} 天。\n\n"
-        f"登录 ZyWork 后在积分页面粘贴兑换码即可领取。\n\n"
+        f"登录 Zhiyao Work 后在积分页面粘贴兑换码即可领取。\n\n"
         f"如非本人操作或已不需要，请忽略此邮件。\n"
-        f"— ZyWork 团队"
+        f"— Zhiyao Work 团队"
     )
     msg = MIMEText(body, "plain", "utf-8")
     msg["Subject"] = subject
-    msg["From"] = formataddr(("ZyWork", from_email))
+    msg["From"] = formataddr(("Zhiyao Work", from_email))
     msg["To"] = to_email
 
     if use_ssl:

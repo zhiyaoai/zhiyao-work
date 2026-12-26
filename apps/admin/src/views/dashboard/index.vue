@@ -329,7 +329,7 @@ const funnel = computed(() => {
     </div>
 
     <div class="welcome-card">
-      <h3 class="welcome-title">欢迎使用 Zy-Code 管理后台</h3>
+      <h3 class="welcome-title">欢迎使用 Zhiyao Work 管理后台</h3>
       <p class="welcome-text">
         在这里您可以管理用户、会员、支付配置、模型提供商及配置等系统资源。
         请从左侧菜单选择需要管理的模块。

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// 登录页（zywork 管理后台）：简约高级风——深空底 + 玻璃拟态卡片 + 单色品牌点缀
+// 登录页（Zhiyao Work 管理后台）：简约高级风——深空底 + 玻璃拟态卡片 + 单色品牌点缀
 import { ref, reactive } from 'vue'
 import { useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
@@ -51,7 +51,7 @@ async function handleLogin() {
     <div class="login-card">
       <div class="login-header">
         <div class="login-logo">zy</div>
-        <h1 class="login-title">zywork 管理后台</h1>
+        <h1 class="login-title">Zhiyao Work 管理后台</h1>
         <p class="login-subtitle">工作台 · 内容 · 会员 · 模型</p>
       </div>
       <a-form
@@ -97,7 +97,7 @@ async function handleLogin() {
         </a-form-item>
       </a-form>
       <div class="login-footer">
-        <span>zywork · 管理控制台</span>
+        <span>Zhiyao Work · 管理控制台</span>
       </div>
     </div>
   </div>

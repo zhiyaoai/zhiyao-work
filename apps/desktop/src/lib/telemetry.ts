@@ -5,7 +5,7 @@
  *
  * 1. 崩溃/异常收集（crash）：
  *    - 渲染层：ErrorBoundary 触发 + window.onerror/unhandledrejection
- *    - 走本地 log IPC 管线（redactDeep 脱敏 → ~/.zycode/logs JSONL，7 天保留）
+ *    - 走本地 log IPC 管线（redactDeep 脱敏 → ~/.zhiyaow/logs JSONL，7 天保留）
  *    - 同时计数入每日聚合，跟随指标一起上报（崩溃事件只带 message 前缀 + 堆栈首行，不带业务数据）
  *
  * 2. 匿名指标（metrics，≤10 个核心指标）：
@@ -19,16 +19,16 @@
  *    - 匿名安装 id（首次启动随机生成，不绑定账号）
  *    - 设置页「诊断数据」开关（默认关闭），关闭时指标只留本地不上报
  *
- * 开关存储：localStorage zycode:telemetryEnabled（独立于 settings store——
+ * 开关存储：localStorage zhiyaow:telemetryEnabled（独立于 settings store——
  * 遥测初始化在 React 之前，且需要 window.onerror 兜底也生效）。
  */
 
 import { API_BASE_URL } from '@/config/app'
 
-const TELEMETRY_KEY = 'zycode:telemetryEnabled'
-const INSTALL_ID_KEY = 'zycode:installId'
-const METRICS_KEY = 'zycode:telemetryMetrics'
-const LAST_REPORT_KEY = 'zycode:telemetryLastReport'
+const TELEMETRY_KEY = 'zhiyaow:telemetryEnabled'
+const INSTALL_ID_KEY = 'zhiyaow:installId'
+const METRICS_KEY = 'zhiyaow:telemetryMetrics'
+const LAST_REPORT_KEY = 'zhiyaow:telemetryLastReport'
 
 /** 每日指标聚合（全部为计数/耗时，无内容） */
 interface DailyMetrics {

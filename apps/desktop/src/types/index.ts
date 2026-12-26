@@ -1,4 +1,4 @@
-// ZyWork 全局类型定义
+// Zhiyao Work 全局类型定义
 
 /** 文件树节点 */
 export interface FileNode {
@@ -114,7 +114,7 @@ export interface ChatMessage {
   plan?: PlanItem[]
   /** 状态 */
   status?: 'pending' | 'streaming' | 'done' | 'error' | 'interrupted'
-  /** 本次对话消耗的积分（done 时后端返回，ZyWork 独有成本可视化） */
+  /** 本次对话消耗的积分（done 时后端返回，Zhiyao Work 独有成本可视化） */
   creditsConsumed?: number
   /** 本轮真实 token 用量（done 时后端返回，对标 Trae token_usage：预算追踪与占用展示） */
   lastUsage?: { prompt_tokens: number; completion_tokens: number }
@@ -305,10 +305,10 @@ export interface ServerModel {
   supports_fc?: boolean
 }
 
-/** 主题：日间 GitHub Light / 夜间 ZyWork Dark / 跟随系统 auto */
-export type ThemeName = 'zycode-dark' | 'github-light' | 'auto'
+/** 主题：日间 GitHub Light / 夜间 Zhiyao Work Dark / 跟随系统 auto */
+export type ThemeName = 'zhiyaow-dark' | 'github-light' | 'auto'
 /** 解析后的实际主题（auto 已展开为日间/夜间） */
-export type ResolvedTheme = 'zycode-dark' | 'github-light'
+export type ResolvedTheme = 'zhiyaow-dark' | 'github-light'
 /** 强调色预设（仅紫色系——与 demo 保持一致，其余强调色已移除） */
 export type AccentName = 'purple'
 

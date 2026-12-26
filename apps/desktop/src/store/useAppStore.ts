@@ -62,7 +62,7 @@ function normalizeProjectPath(path: string, projectName?: string, rootPath?: str
 }
 
 /** 模式持久化 key（localStorage） */
-const MODE_STORAGE_KEY = 'zycode:mode' // 历史遗留：三模式时期 localStorage 键，现仅用于启动时清理旧数据，不再写入
+const MODE_STORAGE_KEY = 'zhiyaow:mode' // 历史遗留：三模式时期 localStorage 键，现仅用于启动时清理旧数据，不再写入
 
 /**
  * 顶栏项目标签行持久化（localStorage）：标签行是"会话现场"而非"历史记录"——
@@ -72,7 +72,7 @@ const MODE_STORAGE_KEY = 'zycode:mode' // 历史遗留：三模式时期 localSt
  * - 初始值：启动时读 localStorage；无记录（首次/清缓存）回退 recentProjects
  * - 写入时机：openProject 新增 / closeProject 摘除 / 关闭非激活标签摘除
  */
-const PROJECT_TABS_KEY = 'zycode:projectTabs'
+const PROJECT_TABS_KEY = 'zhiyaow:projectTabs'
 
 function readPersistedProjectTabs(): string[] | null {
   try {
@@ -835,7 +835,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     // 轻量挂载：只设置 project/tree/projectName（不动 tabs/终端/UI 布局，
     // 也不做 git 快照与代码索引——默认目录是文档工作区而非代码工程）。
-    // 2026-09：projectName 显示真实目录名（如 zycode-workspace）而非
+    // 2026-09：projectName 显示真实目录名（如 zhiyaow-workspace）而非
     // 硬编码「默认工作目录」——文件树根行与侧栏标题直接可读，切换目录后也一致
     const rootName =
       (typeof handle.rootPath === 'string'

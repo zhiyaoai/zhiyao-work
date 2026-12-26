@@ -82,7 +82,7 @@ function getLanguageExtension(path: string): Extension[] {
   }
 }
 
-/** ZyWork 自定义编辑器主题：颜色引用 CSS 变量，主题切换时自动跟随
+/** Zhiyao Work 自定义编辑器主题：颜色引用 CSS 变量，主题切换时自动跟随
  *  dark/light 两个实例仅 variant 不同（影响 caret/selection 默认行为），
  *  颜色完全走 CSS 变量，由 body[data-theme] 决定实际值 */
 const editorSettings = {
@@ -110,12 +110,12 @@ const syntaxStyles = [
   { tag: t.tagName, color: 'rgb(var(--zy-accent-2))' },
   { tag: t.special(t.brace), color: 'rgb(var(--zy-text-soft))' },
 ]
-const zycodeDarkTheme = createTheme({ variant: 'dark', settings: editorSettings, styles: syntaxStyles })
-const zycodeLightTheme = createTheme({ variant: 'light', settings: editorSettings, styles: syntaxStyles })
+const zhiyaowDarkTheme = createTheme({ variant: 'dark', settings: editorSettings, styles: syntaxStyles })
+const zhiyaowLightTheme = createTheme({ variant: 'light', settings: editorSettings, styles: syntaxStyles })
 
 /** 根据解析后的主题选取编辑器主题实例 */
 function getTheme(resolved: ResolvedTheme): Extension {
-  return resolved === 'github-light' ? zycodeLightTheme : zycodeDarkTheme
+  return resolved === 'github-light' ? zhiyaowLightTheme : zhiyaowDarkTheme
 }
 
 /** minimap 容器工厂：返回承载缩略图的 div */
@@ -546,7 +546,7 @@ export function CodeEditor({ path, value, onChange, embedded = false }: Props) {
     }
   }, [fileChange?.oldContent])
 
-  // 跨组件跳转：监听 AIPanel 派发的 'zycode:scroll-to-line' 事件，居中并定位目标行
+  // 跨组件跳转：监听 AIPanel 派发的 'zhiyaow:scroll-to-line' 事件，居中并定位目标行
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent).detail as { path: string; line: number } | undefined
@@ -561,8 +561,8 @@ export function CodeEditor({ path, value, onChange, embedded = false }: Props) {
       })
       view.focus()
     }
-    window.addEventListener('zycode:scroll-to-line', handler)
-    return () => window.removeEventListener('zycode:scroll-to-line', handler)
+    window.addEventListener('zhiyaow:scroll-to-line', handler)
+    return () => window.removeEventListener('zhiyaow:scroll-to-line', handler)
   }, [path])
 
   // 行号定位请求（store 通道）：目标文件可能尚未打开（如全局搜索点击结果），

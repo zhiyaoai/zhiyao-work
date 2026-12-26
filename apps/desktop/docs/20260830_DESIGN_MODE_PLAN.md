@@ -1,4 +1,4 @@
-# ZyWork Design 模式方案
+# Zhiyao Work Design 模式方案
 
 > 版本：v2（2026-08-23 重写）
 > 变更：砍掉 UI 设计画板（Puck/tldraw），Design 模式重新定位为 **AI 工作流模式**；模型配置统一由后台管理，不再走 BYOK。
@@ -16,7 +16,7 @@
 | **tldraw** | 基础形状画板，无图层/自动布局/字体边框等精细能力，手动调不如 Figma，AI 画不如直接写代码 |
 | **Puck + shadcn/ui** | 8 个固定组件，精细度远低于 Figma；288px 右侧面板装不下 Puck 三栏布局；AI 调 `puck_add_component` 受限于组件 props，远不如 Code 模式直接生成 JSX 灵活 |
 
-**核心矛盾**：ZyWork 定位是"让每一个人都能用 AI 做自己的产品"。在这个定位下——
+**核心矛盾**：Zhiyao Work 定位是"让每一个人都能用 AI 做自己的产品"。在这个定位下——
 - 真正的设计师用 Figma（专业工具，画板替代不了）
 - 非设计师/开发者用 AI 直接生成代码（Code 模式已能做到）
 
@@ -62,7 +62,7 @@ Design 模式不再做 UI 设计，转为 **AI 图像/视频创作工作流**：
 ├──────────┴──────────────────────┴───────────────────────────┤
 │                      IPC（Electron 主进程）                   │
 ├─────────────────────────────────────────────────────────────┤
-│                    FastAPI 后端（Zycode-server）              │
+│                    FastAPI 后端（apps/server）              │
 │  ┌─────────────┐  ┌──────────────┐  ┌────────────────────┐  │
 │  │ ModelConfig │  │ 工作流执行服务 │  │ Provider 适配器     │  │
 │  │ (后台管理)   │  │ (节点调度+轮询)│  │ (Cyberbara/Replicate)│  │
@@ -72,9 +72,9 @@ Design 模式不再做 UI 设计，转为 **AI 图像/视频创作工作流**：
 
 ### 2.2 三大改造模块
 
-open-canvas 原生是 Next.js 应用，集成进 ZyWork 需要三步改造：
+open-canvas 原生是 Next.js 应用，集成进 Zhiyao Work 需要三步改造：
 
-| 模块 | open-canvas 原生 | ZyWork 改造方向 | 成本 |
+| 模块 | open-canvas 原生 | Zhiyao Work 改造方向 | 成本 |
 |------|-----------------|----------------|------|
 | **前端画布** | Next.js App Router + React Flow | 剥离 Next 依赖，移植到 Vite + RightPanel 标签页 | 中 |
 | **执行层** | Next.js API Routes（`/api/execute`） | 迁移到 FastAPI 后端，复用 ModelConfig | 高 |
@@ -84,16 +84,16 @@ open-canvas 原生是 Next.js 应用，集成进 ZyWork 需要三步改造：
 
 1. **模型配置后台管理，不走 BYOK**
    - open-canvas 原生让用户在前端填 Cyberbara/OpenRouter/Replicate 的 API Key
-   - ZyWork 改为：管理员在后台配置模型（含 API Key），普通用户只选模型不碰 Key
-   - 理由：符合 ZyWork"开箱即用"定位；API Key 不暴露给前端更安全；与现有 chat 模型管理统一
+   - Zhiyao Work 改为：管理员在后台配置模型（含 API Key），普通用户只选模型不碰 Key
+   - 理由：符合 Zhiyao Work"开箱即用"定位；API Key 不暴露给前端更安全；与现有 chat 模型管理统一
 
 2. **执行层迁移到 FastAPI，不在 Electron 主进程**
    - open-canvas 的 `/api/execute` 是服务端逻辑
-   - ZyWork 已有 FastAPI 后端，且 chat 调用链路成熟（动态读 base_url + api_key + protocol）
+   - Zhiyao Work 已有 FastAPI 后端，且 chat 调用链路成熟（动态读 base_url + api_key + protocol）
    - 图像/视频模型调用复用这套机制，统一在后台管理
 
 3. **画布前端保留 React Flow**
-   - open-canvas 用 `@xyflow/react` 12（React Flow），与 ZyWork 技术栈兼容
+   - open-canvas 用 `@xyflow/react` 12（React Flow），与 Zhiyao Work 技术栈兼容
    - 节点图模型（note/text/image/video/audio）直接移植
 
 ---
@@ -105,7 +105,7 @@ open-canvas 原生是 Next.js 应用，集成进 ZyWork 需要三步改造：
 现有 `model_configs` 表不区分模型类型（全是 chat LLM）。新增 `model_type` 字段区分：
 
 ```python
-# Zycode-server/app/models/model_config.py 扩展
+# apps/server/app/models/model_config.py 扩展
 class ModelConfig(Base):
     # ... 现有字段保留 ...
     model_name = Column(String(100))        # 如 gpt-4o / nano-banana-pro / seedance-1-lite
@@ -145,7 +145,7 @@ class ModelConfig(Base):
 
 ### 3.3 后台管理面板扩展
 
-**文件**：`Zy-code-admin/src/views/models/configs.vue`
+**文件**：`apps/admin/src/views/models/configs.vue`
 
 现有表单增加：
 - `model_type` 下拉（chat/text/image/video/audio，默认 chat）
@@ -166,7 +166,7 @@ class ModelConfig(Base):
 
 ### 3.5 模型目录（Model Catalog）
 
-open-canvas 原生没有 model catalog，每个节点的 model 字符串要手填。ZyWork 改为：
+open-canvas 原生没有 model catalog，每个节点的 model 字符串要手填。Zhiyao Work 改为：
 - 后端新增 `GET /api/client/models?type=image` 接口，按 model_type 过滤返回可用模型列表
 - 前端节点编辑器的 model 字段改为下拉（从后端拉取），不再手填
 - 解决 open-canvas "没有 model catalog" 的已知限制
@@ -301,7 +301,7 @@ POST /api/client/canvas/execute
 ### 6.2 Provider 适配器（后端新增）
 
 ```python
-# Zycode-server/app/services/canvas_providers/
+# apps/server/app/services/canvas_providers/
 
 class CyberbaraProvider:
     """Cyberbara 图像/视频生成"""
@@ -337,7 +337,7 @@ def resolve_node_inputs(node, graph):
 
 ### 6.4 异步任务轮询
 
-图像/视频生成是异步的（创建任务 → 轮询 → 完成）。open-canvas 用前端轮询，ZyWork 改为 **SSE 回推**：
+图像/视频生成是异步的（创建任务 → 轮询 → 完成）。open-canvas 用前端轮询，Zhiyao Work 改为 **SSE 回推**：
 
 ```
 前端 canvas_execute(nodeId)
@@ -353,7 +353,7 @@ def resolve_node_inputs(node, graph):
 
 ### 7.1 能力分层（诚实评估）
 
-| 一致性层级 | 实现方式 | ZyWork 能否做到 |
+| 一致性层级 | 实现方式 | Zhiyao Work 能否做到 |
 |-----------|---------|----------------|
 | **基础链注入** | 上游参考图 → 下游 image-to-image | ✅ 能（open-canvas 原生支持） |
 | **多角度维持** | 同一参考图连多个下游节点 | ✅ 能（节点连线即可） |
@@ -507,7 +507,7 @@ Work 模式                Design 模式              Code 模式
 
 1. **canvas-app.tsx 是 65KB 巨石组件**：耦合了节点渲染、属性面板、执行轮询等所有逻辑，移植时几乎必然要拆分。
 
-2. **Cyberbara 是默认 provider**：open-canvas 默认走 Cyberbara API。需明确管理员去哪获取 Cyberbara/Replicate key——和 ZyWork"开箱即用"定位有摩擦，需后台预置或文档引导。
+2. **Cyberbara 是默认 provider**：open-canvas 默认走 Cyberbara API。需明确管理员去哪获取 Cyberbara/Replicate key——和 Zhiyao Work"开箱即用"定位有摩擦，需后台预置或文档引导。
 
 3. **open-canvas 处于 alpha**：仓库仅 11 个 commit、2 个月未更新。集成后等于自接维护，不能指望上游修 bug。
 

@@ -9,7 +9,7 @@ const user = computed(() => authStore.user)
 
 // 系统信息列表
 const systemInfo = [
-  { label: '系统名称', value: 'Zy-Code 管理后台' },
+  { label: '系统名称', value: 'Zhiyao Work 管理后台' },
   { label: '系统版本', value: 'v1.0.0' },
   { label: '后端地址', value: 'http://localhost:8000' },
   { label: '前端地址', value: 'http://localhost:5174' },

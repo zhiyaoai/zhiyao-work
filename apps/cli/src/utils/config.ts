@@ -1,5 +1,5 @@
 /**
- * 配置管理 — 读写 ~/.zycoderc
+ * 配置管理 — 读写 ~/.zhiyaowrc
  * 存储：服务器地址、认证 token、用户信息
  */
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs'
@@ -7,16 +7,16 @@ import { homedir } from 'node:os'
 import { join, dirname } from 'node:path'
 
 /** 配置文件路径 */
-const CONFIG_PATH = join(homedir(), '.zycoderc')
+const CONFIG_PATH = join(homedir(), '.zhiyaowrc')
 
 /**
  * 默认后端地址（本地开发）。
- * 连接其他部署时用 `zywork config set server <url>` 覆盖。
+ * 连接其他部署时用 `zhiyaow config set server <url>` 覆盖。
  */
 export const DEFAULT_SERVER = 'http://localhost:8000'
 
 /** 配置文件结构 */
-export interface ZyWorkConfig {
+export interface ZhiyaoWorkConfig {
   /** 后端服务器地址 */
   server: string
   /** JWT access token */
@@ -33,7 +33,7 @@ export interface ZyWorkConfig {
 }
 
 /** 默认配置 */
-const DEFAULT_CONFIG: ZyWorkConfig = {
+const DEFAULT_CONFIG: ZhiyaoWorkConfig = {
   server: DEFAULT_SERVER,
   token: null,
   user: null,
@@ -41,7 +41,7 @@ const DEFAULT_CONFIG: ZyWorkConfig = {
 }
 
 /** 读取配置文件 */
-export function loadConfig(): ZyWorkConfig {
+export function loadConfig(): ZhiyaoWorkConfig {
   if (!existsSync(CONFIG_PATH)) {
     return { ...DEFAULT_CONFIG }
   }
@@ -58,7 +58,7 @@ export function loadConfig(): ZyWorkConfig {
 }
 
 /** 写入配置文件 */
-export function saveConfig(config: Partial<ZyWorkConfig>): void {
+export function saveConfig(config: Partial<ZhiyaoWorkConfig>): void {
   const current = loadConfig()
   const merged = { ...current, ...config }
   const dir = dirname(CONFIG_PATH)
@@ -69,7 +69,7 @@ export function saveConfig(config: Partial<ZyWorkConfig>): void {
 }
 
 /** 获取当前配置（带默认值） */
-export function getConfig(): ZyWorkConfig {
+export function getConfig(): ZhiyaoWorkConfig {
   return loadConfig()
 }
 

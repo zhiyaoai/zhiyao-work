@@ -215,7 +215,7 @@ function newCustomModel(_kind?: CustomModelKind): CustomModel {
 export const useSettingsStore = create<SettingsState>()(
   persist(
     (set, get) => ({
-      theme: 'zycode-dark',
+      theme: 'zhiyaow-dark',
       accentColor: 'purple',
       fontSize: 13,
       wordWrap: false,
@@ -469,13 +469,13 @@ export const useSettingsStore = create<SettingsState>()(
       },
     }),
     {
-      name: 'zycode-settings',
+      name: 'zhiyaow-settings',
       version: 11,
       // API Key safeStorage 加密：写入加密/读取解密（见文件头注释）
       storage: encryptedSettingsStorage,
       migrate: (persisted, version) => {
         const s = (persisted ?? {}) as Partial<SettingsState>
-        // 主题现有三档：日间 github-light / 夜间 zycode-dark / 跟随系统 auto
+        // 主题现有三档：日间 github-light / 夜间 zhiyaow-dark / 跟随系统 auto
         // 强调色新增 mono（黑白灰），默认使用 mono；旧版本紫色/非法值统一回落 mono
         // 旧版本遗留的主题值（github-dark/tokyo-night/dracula/one-dark/mono）统一归一化为夜间
         s.theme = normalizeTheme(s.theme as string | undefined)

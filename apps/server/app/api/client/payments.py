@@ -149,7 +149,7 @@ async def create_order(
         if not membership or membership.status != "active":
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="会员等级不存在或已下架")
         amount = float(membership.price)
-        product_name = f"ZyWork会员-{membership.name}"
+        product_name = f"Zhiyao Work会员-{membership.name}"
         membership_id = membership.id
         package_id = None
     else:
@@ -157,7 +157,7 @@ async def create_order(
         if not pkg or pkg.status != "active":
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="积分包不存在或已下架")
         amount = float(pkg.price)
-        product_name = f"ZyWork积分包-{pkg.name}"
+        product_name = f"Zhiyao Work积分包-{pkg.name}"
         membership_id = None
         package_id = pkg.id
 
@@ -340,7 +340,7 @@ async def payment_return(request: Request, db: AsyncSession = Depends(get_async_
 
     icon = "✓" if paid else "⏳"
     title = "支付成功" if paid else "支付确认中"
-    msg = "请返回 ZyWork 客户端查看会员状态" if paid else "如已支付，请返回客户端点击「查询订单状态」"
+    msg = "请返回 Zhiyao Work 客户端查看会员状态" if paid else "如已支付，请返回客户端点击「查询订单状态」"
 
     return f"""
     <!DOCTYPE html>

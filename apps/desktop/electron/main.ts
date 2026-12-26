@@ -19,7 +19,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 // 开发环境：Vite 开发服务器地址
 const VITE_DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL
 
-// 开发环境：将 Electron 用户数据目录放在用户主目录下（~/.zycode-dev-data），
+// 开发环境：将 Electron 用户数据目录放在用户主目录下（~/.zhiyaow-dev-data），
 // 而非项目根目录内的 .electron-data。原因：Vite 的 chokidar 会递归扫描项目
 // 根目录，对 Electron 运行时锁定的文件（Cookies / Local Storage / leveldb）
 // 调用 fs.watch 会触发 EBUSY 崩溃（EBUSY 不在 chokidar ignorePermissionErrors
@@ -27,7 +27,7 @@ const VITE_DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL
 // 这些文件，从根本上消除 EBUSY。不用 AppData 以避免历史上遇到的权限问题。
 const isDev = !!VITE_DEV_SERVER_URL || !app.isPackaged
 if (isDev) {
-  const localDataPath = path.join(app.getPath('home'), '.zycode-dev-data')
+  const localDataPath = path.join(app.getPath('home'), '.zhiyaow-dev-data')
   app.setPath('userData', localDataPath)
   app.setPath('cache', path.join(localDataPath, 'cache'))
 }
@@ -142,7 +142,7 @@ function createWindow() {
     minWidth: 900,
     minHeight: 600,
     show: false,
-    title: 'ZyWork',
+    title: 'Zhiyao Work',
     titleBarStyle: 'hidden',
     icon: path.join(__dirname, '..', 'build', 'logo.png'),
     webPreferences: {
@@ -208,7 +208,7 @@ app.whenReady().then(() => {
   // "创建时快照"（对已创建 webview 无效），必须在任何 webview 创建前执行——此处即
   // app ready 最早点，早于窗口加载与节点挂载。persist:zy-web 为画板节点+浏览器面板共用。
   const rawUA = session.fromPartition('persist:zy-web').getUserAgent()
-  const cleanUA = rawUA.replace(/\s*Electron\/[\d.]+/g, '').replace(/\s*zywork\/[\d.]+/g, '')
+  const cleanUA = rawUA.replace(/\s*Electron\/[\d.]+/g, '').replace(/\s*zhiyaow\/[\d.]+/g, '')
   session.fromPartition('persist:zy-web').setUserAgent(cleanUA)
   console.log('[zy-webview-ua] webview 会话 UA 已清洗:', cleanUA)
   // 启动时清理上次残留的 PTY 孤儿进程（窗口崩溃/强杀时不触发 before-quit）

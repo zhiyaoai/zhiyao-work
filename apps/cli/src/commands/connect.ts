@@ -1,7 +1,7 @@
 /**
- * zywork connect --editor <name> — 编辑器集成
+ * zhiyaow connect --editor <name> — 编辑器集成
  *
- * 检测编辑器是否安装，引导安装 ZyWork 插件。
+ * 检测编辑器是否安装，引导安装 Zhiyao Work 插件。
  */
 import chalk from 'chalk'
 import { execSync } from 'node:child_process'
@@ -10,7 +10,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 export function connectCommand(editor: string): void {
-  console.log(chalk.cyan('\n  ZyWork 编辑器集成\n'))
+  console.log(chalk.cyan('\n  Zhiyao Work 编辑器集成\n'))
 
   switch (editor.toLowerCase()) {
     case 'vscode':
@@ -52,22 +52,22 @@ function connectVSCode(): void {
 
   console.log(chalk.green('  ✓ 检测到 VS Code'))
 
-  // 检查 ZyWork 插件是否已安装
+  // 检查 Zhiyao Work 插件是否已安装
   let installed = false
   try {
     const output = execSync('code --list-extensions', { encoding: 'utf-8', shell: process.platform === 'win32' ? 'powershell.exe' : undefined })
-    installed = output.includes('zywork') || output.includes('zycode')
+    installed = output.includes('zhiyaow')
   } catch {
     // ignore
   }
 
   if (installed) {
-    console.log(chalk.green('  ✓ ZyWork 插件已安装'))
-    console.log(chalk.dim('\n  打开 VS Code，使用 Ctrl+Shift+P → "ZyWork: Start" 即可开始\n'))
+    console.log(chalk.green('  ✓ Zhiyao Work 插件已安装'))
+    console.log(chalk.dim('\n  打开 VS Code，使用 Ctrl+Shift+P → "Zhiyao Work: Start" 即可开始\n'))
   } else {
-    console.log(chalk.yellow('\n  ZyWork VS Code 插件尚未安装'))
+    console.log(chalk.yellow('\n  Zhiyao Work VS Code 插件尚未安装'))
     console.log(chalk.dim('  插件开发中，敬请期待...\n'))
-    // 未来：code --install-extension zywork.zywork-vscode
+    // 未来：code --install-extension zhiyaow.zhiyaow-vscode
   }
 }
 

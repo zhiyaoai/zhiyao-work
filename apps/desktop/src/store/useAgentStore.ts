@@ -331,7 +331,7 @@ export interface AgentDraft {
  * 默认智能体已服务端化（2026-09）：注册发放配置由后端 agent_blueprints 蓝本表
  * 管理（admin 后台可改），注册时与拉列表时由服务端幂等复制到用户名下
  * （GET /api/client/agents 内部自动兜底）。客户端不再持有硬编码种子。
- * 旧版 localStorage 标记（zycode:agents-seeded-* / agent-tpl-seeded-*）已废弃。
+ * 旧版 localStorage 标记（zhiyaow:agents-seeded-* / agent-tpl-seeded-*）已废弃。
  */
 
 /** 第六十八轮 icon 升级映射：旧 emoji 值 → zy: key（用户改过名字/icon 的不动） */

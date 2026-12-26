@@ -190,7 +190,7 @@ h1 {{ font-size: 20px; color: #333; }}
 </div>
 {''.join(msgs_html)}
 <div style="text-align:center;margin-top:40px;color:#999;font-size:12px;">
-  由 ZyWork 生成 · <a href="/">立即体验</a>
+  由 Zhiyao Work 生成 · <a href="/">立即体验</a>
 </div>
 </body>
 </html>"""

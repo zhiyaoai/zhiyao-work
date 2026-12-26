@@ -80,7 +80,7 @@ class LocalMcpConnection {
     const initResult = (await this.call('initialize', {
       protocolVersion: '2025-03-26',
       capabilities: {},
-      clientInfo: { name: 'ZyCode-MCP', version: '1.0.0' },
+      clientInfo: { name: 'Zhiyao-Work-MCP', version: '1.0.0' },
     })) as { protocolVersion?: string } | null
     void initResult
     // notifications/initialized（无 id，无响应）

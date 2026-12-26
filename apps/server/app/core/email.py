@@ -112,7 +112,7 @@ async def _send_smtp(
     def _send():
         subject = "知钥验证码"
         body = (
-            f"您正在登录 ZyWork，验证码为：{code}\n\n"
+            f"您正在登录 Zhiyao Work，验证码为：{code}\n\n"
             f"验证码 5 分钟内有效，请勿泄露给他人。\n"
             f"如非本人操作，请忽略此邮件。"
         )

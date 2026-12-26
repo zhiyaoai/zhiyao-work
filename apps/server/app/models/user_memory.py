@@ -1,7 +1,7 @@
 """用户记忆 / 规则引擎表。
 
 对标 Trae Global Memory + Rules：
-  - 项目级：.zywork/rules.md（按 project_path 隔离）
+  - 项目级：.zhiyaow/rules.md（按 project_path 隔离）
   - 用户级：跨对话全局记忆（用户偏好、习惯等）
 
 数据流：

@@ -61,7 +61,7 @@ _ASSET_PROXY_TTL = 3600  # 签名时效：1 小时（产物生成后立即下载
 
 def _asset_proxy_key() -> bytes:
     """代理签名密钥：HMAC-SHA256 派生自 JWT_SECRET（域分隔，用途独立）。"""
-    return hashlib.sha256(b"zycode-asset-proxy:" + settings.JWT_SECRET_KEY.encode()).digest()
+    return hashlib.sha256(b"zhiyaow-asset-proxy:" + settings.JWT_SECRET_KEY.encode()).digest()
 
 
 def _sign_asset_proxy_url(target: str, fwd_headers: dict[str, str]) -> str:

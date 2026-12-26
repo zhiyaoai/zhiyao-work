@@ -1,10 +1,10 @@
 {
-  "name": "zywork",
+  "name": "zhiyao-work",
   "private": true,
   "version": "1.1.2",
   "type": "module",
-  "description": "ZyWork - 轻量级 AI 原生一体化工作台",
-  "author": "ZyWork",
+  "description": "Zhiyao Work - 轻量级 AI 原生一体化工作台",
+  "author": "Zhiyao Work",
   "main": "dist-electron/main.mjs",
   "scripts": {
     "dev": "vite",
@@ -85,8 +85,8 @@
     "@codemirror/lint": "6.8.5"
   },
   "build": {
-    "appId": "studio.zywork.app",
-    "productName": "ZyWork",
+    "appId": "studio.zhiyao.work",
+    "productName": "Zhiyao Work",
     "directories": {
       "output": "release"
     },
@@ -141,18 +141,18 @@
           ]
         }
       ],
-      "artifactName": "ZyWork-${version}-win-${arch}.${ext}"
+      "artifactName": "ZhiyaoWork-${version}-win-${arch}.${ext}"
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "ZyWork",
-      "artifactName": "ZyWork-${version}-win-${arch}-setup.${ext}"
+      "shortcutName": "Zhiyao Work",
+      "artifactName": "ZhiyaoWork-${version}-win-${arch}-setup.${ext}"
     },
     "portable": {
-      "artifactName": "ZyWork-${version}-win-${arch}-portable.${ext}"
+      "artifactName": "ZhiyaoWork-${version}-win-${arch}-portable.${ext}"
     },
     "mac": {
       "target": [
@@ -164,7 +164,7 @@
           ]
         }
       ],
-      "artifactName": "ZyWork-${version}-mac-${arch}.${ext}",
+      "artifactName": "ZhiyaoWork-${version}-mac-${arch}.${ext}",
       "category": "public.app-category.developer-tools"
     },
     "dmg": {
@@ -197,9 +197,9 @@
           ]
         }
       ],
-      "artifactName": "ZyWork-${version}-linux-${arch}.${ext}",
+      "artifactName": "ZhiyaoWork-${version}-linux-${arch}.${ext}",
       "category": "Development",
-      "maintainer": "ZyWork"
+      "maintainer": "Zhiyao Work"
     }
   },
   "allowScripts": {

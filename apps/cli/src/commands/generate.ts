@@ -1,5 +1,5 @@
 /**
- * zywork generate '描述' — 一次性生成代码
+ * zhiyaow generate '描述' — 一次性生成代码
  *
  * 发送用户描述到后端，AI 通过工具调用直接创建/修改文件。
  * 流式输出 AI 回复，实时执行工具调用。
@@ -21,7 +21,7 @@ export async function generateCommand(description: string): Promise<void> {
   const config = loadConfig()
 
   if (!config.token) {
-    console.error(chalk.red('\n  请先登录: zywork login\n'))
+    console.error(chalk.red('\n  请先登录: zhiyaow login\n'))
     process.exit(1)
   }
 
@@ -34,7 +34,7 @@ export async function generateCommand(description: string): Promise<void> {
   }
 
   const projectRoot = process.cwd()
-  console.log(chalk.cyan(`\n  ZyWork Generate\n`))
+  console.log(chalk.cyan(`\n  Zhiyao Work Generate\n`))
   console.log(chalk.dim(`  项目: ${projectRoot}`))
   console.log(chalk.dim(`  描述: ${description}\n`))
 

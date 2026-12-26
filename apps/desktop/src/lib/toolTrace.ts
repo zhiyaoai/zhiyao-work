@@ -6,7 +6,7 @@
  * 诊断只能靠推断。现改为三路输出：
  *
  * 1. console（保留）：开发态即时观测，与原版形态一致（[zytrace #N] 可折叠分组）
- * 2. IPC → 主进程 JSONL：append-only 崩溃安全，~/.zycode/logs/trace-YYYYMMDD.jsonl，
+ * 2. IPC → 主进程 JSONL：append-only 崩溃安全，~/.zhiyaow/logs/trace-YYYYMMDD.jsonl，
  *    保留 7 天，自动脱敏密钥/令牌，可用 jq 分析
  * 3. 内存环形缓冲（最近 1000 事件）：query_logs 工具的数据源，AI 自纠查询用
  *

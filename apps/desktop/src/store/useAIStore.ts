@@ -2199,7 +2199,7 @@ export const useAIStore = create<AIState>()(
      *       如"现在让我读取…"复读但不沉淀结论）——退化态常以此形态绕过 (b) 的 content=0 门禁
      * 豁免：thinking>0 + 有工具调用 = 正常 FC（AI 思考后直接调工具）→ 不计入
      * 豁免：content≥阈值（有实质文本输出）→ 不计入
-     * 对标 Trae Agent base_agent.py L265；ZyWork 变体：判据是"有没有在思考"而非"有没有工具调用"
+     * 对标 Trae Agent base_agent.py L265；Zhiyao Work 变体：判据是"有没有在思考"而非"有没有工具调用"
      * 只注入事实（连续次数 + 当前迭代进度），不注入建议或指令——决策权交给 AI
      * 第四十四轮修正：执行了工具 = 有进展，不计入（详见 checkBudgetAndLoops 内注释） */
     let consecutiveEmptyResponseCount = 0
@@ -3493,7 +3493,7 @@ export const useAIStore = create<AIState>()(
           if (json.credits !== undefined) {
             useAuthStore.getState().updateUser({ credits: json.credits })
           }
-          // 存储本次消耗的积分到消息上（成本可视化，ZyWork 独有）
+          // 存储本次消耗的积分到消息上（成本可视化，Zhiyao Work 独有）
           const consumed = json.credits_consumed
           setMsgs(
             (msgs) =>
@@ -4569,7 +4569,7 @@ export const useAIStore = create<AIState>()(
   },
   }),
   {
-    name: 'zycode-ai-store',
+    name: 'zhiyaow-ai-store',
     // P1.2 修复：sessionStorage → localStorage。sessionStorage 刷新可恢复但 Electron 重启即清空，
     // 连 currentConversationId 都丢（"重启后消息区空白"根因之一）。localStorage 跨重启保留。
     // 仅存会话 id/计划/审批模式/任务槽（纯数据，体积小），messages 仍不持久化（从后端补全）。

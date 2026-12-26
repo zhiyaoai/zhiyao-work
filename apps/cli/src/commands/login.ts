@@ -1,10 +1,10 @@
 /**
- * zywork login — 邮箱验证码登录
+ * zhiyaow login — 邮箱验证码登录
  *
  * 1. 输入邮箱
  * 2. 发送验证码（开发模式直接返回 dev_code）
  * 3. 输入验证码
- * 4. 登录获取 token，保存到 ~/.zycoderc
+ * 4. 登录获取 token，保存到 ~/.zhiyaowrc
  */
 import chalk from 'chalk'
 import inquirer from 'inquirer'
@@ -29,7 +29,7 @@ interface LoginResponse {
 }
 
 export async function loginCommand(): Promise<void> {
-  console.log(chalk.cyan('\n  ZyWork 登录\n'))
+  console.log(chalk.cyan('\n  Zhiyao Work 登录\n'))
 
   // 检查当前服务器配置
   const config = loadConfig()
@@ -51,7 +51,7 @@ export async function loginCommand(): Promise<void> {
     }
   } catch (err) {
     spinner.fail(`连接服务器失败: ${(err as Error).message}`)
-    console.error(chalk.yellow(`\n  请检查服务器地址是否正确，使用 zywork config set server <url> 修改\n`))
+    console.error(chalk.yellow(`\n  请检查服务器地址是否正确，使用 zhiyaow config set server <url> 修改\n`))
     process.exit(1)
   }
 
@@ -109,7 +109,7 @@ export async function loginCommand(): Promise<void> {
     console.log(chalk.green(`\n  欢迎, ${data.user.username}!`))
     console.log(chalk.dim(`  邮箱: ${data.user.email}`))
     console.log(chalk.dim(`  积分: ${data.user.credits}`))
-    console.log(chalk.dim(`\n  配置已保存到 ~/.zycoderc\n`))
+    console.log(chalk.dim(`\n  配置已保存到 ~/.zhiyaowrc\n`))
   } catch (err) {
     loginSpinner.fail(`登录失败: ${(err as Error).message}`)
     process.exit(1)

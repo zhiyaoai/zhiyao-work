@@ -41,7 +41,7 @@ _TASK_DEFINITIONS = [
     {
         "key": "first_chat",
         "title": "首次对话",
-        "description": "完成一次 AI 对话，体验 ZyWork 编程能力",
+        "description": "完成一次 AI 对话，体验 Zhiyao Work 编程能力",
         "hint": "在 AI 面板发送一条消息",
     },
     {

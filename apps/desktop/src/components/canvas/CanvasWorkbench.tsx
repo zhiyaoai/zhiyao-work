@@ -38,7 +38,7 @@ import { estimateMessageTokens } from '@/lib/context/compression'
  * 批次 D 起为应用唯一外壳（旧三模式布局已移除，能力代码被本组件吸收复用）
  *
  * P1b 工作目录：
- * - 挂载时无项目 → 自动挂载默认工作目录（~/.zycode-workspace/，与旧 Work 模式兜底一致）
+ * - 挂载时无项目 → 自动挂载默认工作目录（~/.zhiyaow-workspace/，与旧 Work 模式兜底一致）
  * - 用户可通过侧栏「打开目录」手动切换工作目录
  * - 项目挂载/切换 → 自动从项目根 .zyboard 恢复画板（节点/视口/关闭归档）
  *
@@ -305,7 +305,7 @@ function ChatDock() {
   /** 气泡面板折叠态：把手下拉收起消息区，输入条保留；再上拉/点击把手恢复（demo v9） */
   const [collapsed, setCollapsed] = useState(false)
   /** 把手拖拽（demo .comp-handle 1:1）：上拉 >24px 展开 / 下拉 >24px 收起；
-   *  位移 <6px 视为点击切换。收起态点击输入框聚焦时自动展开（ZyWork 交互） */
+   *  位移 <6px 视为点击切换。收起态点击输入框聚焦时自动展开（Zhiyao Work 交互） */
   const handleRef = useRef<HTMLDivElement>(null)
   const handleDragRef = useRef<{ y0: number; startCollapsed: boolean } | null>(null)
   const onHandlePointerDown = useCallback((e: React.PointerEvent) => {
@@ -860,7 +860,7 @@ function ChatDock() {
             头像 ring 高亮 + 角标勾；发送仍自动带 "@名字 " 前缀（pinnedAgent 逻辑不变）。
             模板推荐链（agent.default_template_ids）也随标签一并移除，走 # 菜单入口 */}
         {/* 输入区（demo v9 .comp-input / .comp-box + 反馈#3）：输入框一行（收起态唯一可见行，
-            自带描边成独立胶囊）。审批策略在输入框内右端（原 ZyWork 位置，发送键左侧） */}
+            自带描边成独立胶囊）。审批策略在输入框内右端（原 Zhiyao Work 位置，发送键左侧） */}
         <div className="relative flex w-full flex-col px-3 pb-3 pt-1.5 data-[state=collapsed]:px-0 data-[state=collapsed]:pb-0 data-[state=collapsed]:pt-0" data-state={collapsed ? 'collapsed' : 'open'}>
           {/* @ 引用 / # 模板菜单（输入条上方浮层）。选中/悬停中性底色+左缘指示条
               （2026-10 去紫：accent 底色改 bg-zy-bg-soft，与设置侧栏同范式） */}
@@ -995,7 +995,7 @@ function ChatDock() {
                 onUnlinkTpl={(id, text) => { lastUnlinkedTplRef.current = { id, text } }}
               />
             </div>
-            {/* 命令审批模式（手动/自动/全部自动）：原 ZyWork 位置——输入框内、发送键左侧
+            {/* 命令审批模式（手动/自动/全部自动）：原 Zhiyao Work 位置——输入框内、发送键左侧
                 （反馈#3：收起态也保留，审批策略始终可切换） */}
             <ApprovalModeSelector />
             {isStreaming ? (

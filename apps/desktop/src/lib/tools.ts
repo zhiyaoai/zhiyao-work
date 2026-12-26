@@ -505,7 +505,7 @@ export async function applyDiskThresholdGate(call: ToolCall, result: ToolResult)
     if (body.length <= DISK_PREVIEW_LINES * 2 + 4) return result // 行数不多只是行长——落盘无收益
 
     const hashInput = `${result.tool}|${JSON.stringify(call.args)}|${Date.now().toString(36)}`
-    const rel = `.zywork/tmp/tool-results/${result.tool}-${_hashStr(hashInput)}.txt`
+    const rel = `.zhiyaow/tmp/tool-results/${result.tool}-${_hashStr(hashInput)}.txt`
     await proj.writeFile(rel, data)
 
     const head = body.slice(0, DISK_PREVIEW_LINES)
@@ -555,7 +555,7 @@ export async function executeOne(call: ToolCall, streamMode?: AppMode, signal?: 
   try {
     const result = await executeOneInner(call, streamMode, signal, t)
     // B0-1 大工具结果落盘闸（20261102 PRD §4）：read_file/parse_document 无 offset 的
-    // 全量读结果 >16000 字符 → 完整内容落盘 .zywork/tmp/tool-results/，主上下文只留
+    // 全量读结果 >16000 字符 → 完整内容落盘 .zhiyaow/tmp/tool-results/，主上下文只留
     // meta + 首尾各 30 行 + 落盘路径 + 续读指引（对标 Claude Code BASH_MAX_OUTPUT_LENGTH）。
     // 落盘失败静默退化为旧截断行为（不阻塞工具结果返回）
     const gated = await applyDiskThresholdGate(call, result)

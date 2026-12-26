@@ -322,8 +322,8 @@ describe('B1 veryOld read_file 区间锚（把"重读"变"续读"）', () => {
   })
 
   it('B0-1 落盘结果 veryOld：摘要指向落盘路径续读', () => {
-    const c = aged(readToolMsg('src/big.ts', { diskArchived: '.zywork/tmp/tool-results/read_file-abc.txt' }), () => null)
-    expect(c).toContain('.zywork/tmp/tool-results/read_file-abc.txt')
+    const c = aged(readToolMsg('src/big.ts', { diskArchived: '.zhiyaow/tmp/tool-results/read_file-abc.txt' }), () => null)
+    expect(c).toContain('.zhiyaow/tmp/tool-results/read_file-abc.txt')
     expect(c).toContain('禁止对源文件全量重读')
   })
 })

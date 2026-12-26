@@ -1,6 +1,6 @@
 """MCP 市场目录：内置精选 MCP 服务器清单。
 
-P5① MCP 市场（zycode-gap-roadmap）：
+P5① MCP 市场（zhiyaow-gap-roadmap）：
 - 后端只内置元数据（分类/描述/env 变量 schema/图标提示），不含密钥
 - 全部为 SSE/HTTP 远程服务器（后端 stdio spawn 不可用——服务器在云端，用户进程在本地）
 - 客户端「市场」页浏览卡片 → 一键安装（POST /api/client/mcp 写入用户配置）→ 连接测试

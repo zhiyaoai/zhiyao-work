@@ -1,5 +1,5 @@
 /**
- * API 客户端 — 连接 ZyWork 远程后端
+ * API 客户端 — 连接 Zhiyao Work 远程后端
  *
  * 所有 HTTP 请求统一在此封装，自动携带 JWT token。
  * 流式聊天通过 fetch + ReadableStream 解析 SSE。

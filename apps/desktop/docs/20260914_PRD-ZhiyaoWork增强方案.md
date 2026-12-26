@@ -1,10 +1,10 @@
-# ZyCode 增强方案 PRD：智能工作流 / 多Key并发 / 沉浸模式
+# Zhiyao Work 增强方案 PRD：智能工作流 / 多Key并发 / 沉浸模式
 
 | 字段 | 值 |
 |---|---|
 | 文档版本 | v1.0 |
 | 创建日期 | 2026-08-27 |
-| 产品 | ZyCode（Electron + React 客户端）/ Zycode-server（FastAPI 后端）/ Zy-code-admin（Vue 管理后台） |
+| 产品 | Zhiyao Work（Electron + React 客户端）/ apps/server（FastAPI 后端）/ apps/admin（Vue 管理后台） |
 | 范围 | 设计模式工作流增强、模型多 API Key 并发、三模式沉浸模式 |
 | 状态 | 待评审 |
 
@@ -12,7 +12,7 @@
 
 ## 0. 背景与目标
 
-ZyCode 定位为「AI 驱动的全能工作台」，已实现 Work / Code / Design 三大模式。当前在三个方面存在提升空间：
+Zhiyao Work 定位为「AI 驱动的全能工作台」，已实现 Work / Code / Design 三大模式。当前在三个方面存在提升空间：
 
 1. **设计模式工作流**：节点画布已具备基础能力（5 类节点、6 类参考边、SSE 执行），但在智能化（剧本→视频一键生成）、执行效率（无并行调度）、交互便捷度、视频一致性方面不足。
 2. **模型并发能力**：每个模型仅支持单 API Key，对话/生图/生视频串行，无法利用多 Key 提升吞吐与容灾。
@@ -217,7 +217,7 @@ export type CanvasEdgeType =
 
 ### 2.2 数据模型
 
-**后端 ModelConfig 扩展**（Zycode-server）：
+**后端 ModelConfig 扩展**（apps/server）：
 ```python
 class ApiKeyEntry(BaseModel):
     key: str
@@ -278,7 +278,7 @@ async def chat_stream(model_id, ...):
 
 **前提**：多 API Key 是 FR-1.3 并行调度的基座。
 
-### 2.5 管理后台（Zy-code-admin）
+### 2.5 管理后台（apps/admin）
 
 **模型编辑页**：
 - `api_keys` 多输入框（动态增删）
@@ -505,22 +505,22 @@ interface AppState {
 
 | 关注点 | 文件 |
 |---|---|
-| 画布类型定义 | `ZyCode/src/lib/canvas/types.ts` |
-| 画布桥接 | `ZyCode/src/lib/canvasBridge.ts` |
-| 画布组件 | `ZyCode/src/components/design/WorkflowCanvas.tsx` |
-| AI 工具定义 | `ZyCode/src/lib/tools.ts` |
-| 设计状态 | `ZyCode/src/store/useDesignStore.ts` |
-| 应用状态 | `ZyCode/src/store/useAppStore.ts` |
-| AI 状态 | `ZyCode/src/store/useAIStore.ts` |
-| 三模式布局 | `ZyCode/src/components/modes/{Work,Code,Design}ModeLayout.tsx` |
-| 左侧栏 | `ZyCode/src/components/modes/LeftSidebar.tsx` |
-| 右侧面板 | `ZyCode/src/components/modes/RightPanel.tsx` |
-| AI 对话面板 | `ZyCode/src/components/AIPanel/AIPanel.tsx` |
-| 编辑区 | `ZyCode/src/components/EditorArea/EditorArea.tsx` |
-| 全局快捷键 | `ZyCode/src/App.tsx` |
-| 后端对话流 | `Zycode-server/app/api/client/chat.py` |
-| 后端画布执行 | `Zycode-server/app/api/client/canvas.py`（推测） |
-| Admin API | `Zy-code-admin/src/api/index.ts` |
+| 画布类型定义 | `apps/desktop/src/lib/canvas/types.ts` |
+| 画布桥接 | `apps/desktop/src/lib/canvasBridge.ts` |
+| 画布组件 | `apps/desktop/src/components/design/WorkflowCanvas.tsx` |
+| AI 工具定义 | `apps/desktop/src/lib/tools.ts` |
+| 设计状态 | `apps/desktop/src/store/useDesignStore.ts` |
+| 应用状态 | `apps/desktop/src/store/useAppStore.ts` |
+| AI 状态 | `apps/desktop/src/store/useAIStore.ts` |
+| 三模式布局 | `apps/desktop/src/components/modes/{Work,Code,Design}ModeLayout.tsx` |
+| 左侧栏 | `apps/desktop/src/components/modes/LeftSidebar.tsx` |
+| 右侧面板 | `apps/desktop/src/components/modes/RightPanel.tsx` |
+| AI 对话面板 | `apps/desktop/src/components/AIPanel/AIPanel.tsx` |
+| 编辑区 | `apps/desktop/src/components/EditorArea/EditorArea.tsx` |
+| 全局快捷键 | `apps/desktop/src/App.tsx` |
+| 后端对话流 | `apps/server/app/api/client/chat.py` |
+| 后端画布执行 | `apps/server/app/api/client/canvas.py`（推测） |
+| Admin API | `apps/admin/src/api/index.ts` |
 
 ---
 

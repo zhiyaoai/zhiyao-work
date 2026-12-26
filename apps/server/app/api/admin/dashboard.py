@@ -84,7 +84,7 @@ async def dashboard(
             "pending_orders": pending_orders,
             "total_revenue": float(total_revenue),
             "daily_new_users": daily_users_data,
-            # 前端期望字段别名（对齐 Zy-code-admin/src/views/dashboard/index.vue）
+            # 前端期望字段别名（对齐 apps/admin/src/views/dashboard/index.vue）
             "user_count": total_users,
             "new_users_today": today_new_users,
             "order_count": total_orders,

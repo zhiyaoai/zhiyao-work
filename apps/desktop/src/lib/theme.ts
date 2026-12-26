@@ -8,14 +8,14 @@ interface AccentVariant {
 }
 
 /** 主题元信息（用于设置面板展示）
- *  夜间 ZyWork Dark / 日间 GitHub Light / 跟随系统 auto */
+ *  夜间 Zhiyao Work Dark / 日间 GitHub Light / 跟随系统 auto */
 export const THEMES: {
   id: ThemeName
   name: string
   preview: string
   icon: 'sun' | 'moon' | 'monitor'
 }[] = [
-  { id: 'zycode-dark', name: '夜间', preview: '#0d1117', icon: 'moon' },
+  { id: 'zhiyaow-dark', name: '夜间', preview: '#0d1117', icon: 'moon' },
   { id: 'github-light', name: '日间', preview: '#ffffff', icon: 'sun' },
   { id: 'auto', name: '跟随系统', preview: 'linear-gradient(135deg, #ffffff 50%, #0d1117 50%)', icon: 'monitor' },
 ]
@@ -37,7 +37,7 @@ export const ACCENT_PRESETS: Record<
 /** 归一化主题（'auto' / 'github-light' 保留；历史遗留值统一回落夜间） */
 export function normalizeTheme(theme: string | undefined | null): ThemeName {
   if (theme === 'github-light' || theme === 'auto') return theme
-  return 'zycode-dark'
+  return 'zhiyaow-dark'
 }
 
 /** 归一化强调色（仅紫色系；历史遗留 mono/blue/cyan/orange 统一回落紫色） */
@@ -49,7 +49,7 @@ export function normalizeAccent(accent: string | undefined | null): AccentName {
 /** 解析 'auto' 主题为实际日间/夜间（基于系统 prefers-color-scheme） */
 export function resolveTheme(theme: ThemeName): ResolvedTheme {
   if (theme !== 'auto') return theme
-  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'zycode-dark' : 'github-light'
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'zhiyaow-dark' : 'github-light'
 }
 
 /** 应用强调色到 body inline 样式（覆盖 CSS 变量默认值）

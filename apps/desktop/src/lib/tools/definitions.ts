@@ -433,7 +433,7 @@ export function getToolsSchema(mode?: 'work' | 'code' | 'design' | 'canvas'): To
       type: 'function',
       function: {
         name: 'read_file',
-        description: '读取文本文件内容（代码/配置/Markdown 等；图片扩展名返回 base64）。二进制格式不支持：.xlsx/.xls/.csv/.pdf/.docx/.pptx 请用 parse_document。返回结构化元数据（行号、是否截断等）+ 带行号的内容。已读过的文件内容已在上下文中，勿重复全量读取；仅需特定行段时用 offset/limit 续读。多文件全面调研任务（≥3 文件或预计 >2000 行）应改用 call_agent 委派子代理，由其独立窗口读取消化，主对话只收摘要报告。文件的历史读取结果老化后，摘要中的"已看区间"是续读锚点——需要未读部分用 offset 续读（命中缓存零 I/O），禁止对已看区间全量重读；超阈值大文件结果会自动落盘（.zywork/tmp/tool-results/），按落盘路径 + offset 续读。',
+        description: '读取文本文件内容（代码/配置/Markdown 等；图片扩展名返回 base64）。二进制格式不支持：.xlsx/.xls/.csv/.pdf/.docx/.pptx 请用 parse_document。返回结构化元数据（行号、是否截断等）+ 带行号的内容。已读过的文件内容已在上下文中，勿重复全量读取；仅需特定行段时用 offset/limit 续读。多文件全面调研任务（≥3 文件或预计 >2000 行）应改用 call_agent 委派子代理，由其独立窗口读取消化，主对话只收摘要报告。文件的历史读取结果老化后，摘要中的"已看区间"是续读锚点——需要未读部分用 offset 续读（命中缓存零 I/O），禁止对已看区间全量重读；超阈值大文件结果会自动落盘（.zhiyaow/tmp/tool-results/），按落盘路径 + offset 续读。',
         parameters: {
           type: 'object',
           properties: {

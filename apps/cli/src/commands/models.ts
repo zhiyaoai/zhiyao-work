@@ -1,5 +1,5 @@
 /**
- * zywork models — 查看可用模型列表
+ * zhiyaow models — 查看可用模型列表
  */
 import chalk from 'chalk'
 import { get } from '../api/client.js'
@@ -10,7 +10,7 @@ export async function modelsCommand(): Promise<void> {
   const config = loadConfig()
 
   if (!config.token) {
-    console.error(chalk.red('\n  请先登录: zywork login\n'))
+    console.error(chalk.red('\n  请先登录: zhiyaow login\n'))
     process.exit(1)
   }
 
@@ -29,5 +29,5 @@ export async function modelsCommand(): Promise<void> {
   }
 
   console.log(chalk.dim(`\n  ★ = 当前默认模型`))
-  console.log(chalk.dim(`  使用 zywork config set modelId <ID> 切换模型\n`))
+  console.log(chalk.dim(`  使用 zhiyaow config set modelId <ID> 切换模型\n`))
 }

@@ -194,7 +194,7 @@ export function StatusBar() {
         </button>
       </Tooltip>
 
-      {/* 主题（P5 修复：中文映射复用 theme.ts THEMES，原直出枚举 'zycode-dark'） */}
+      {/* 主题（P5 修复：中文映射复用 theme.ts THEMES，原直出枚举 'zhiyaow-dark'） */}
       <Tooltip label="主题" side="top">
         <button
           onClick={() => setSettingsOpen(true)}

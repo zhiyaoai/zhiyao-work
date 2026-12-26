@@ -5,7 +5,7 @@
  */
 
 export function CLI_SYSTEM_PROMPT(projectRoot: string): string {
-  return `你是 ZyWork CLI，一个 AI 编程助手。你正在命令行环境中工作，用户通过 \`zywork generate\` 或 \`zywork chat\` 与你交互。
+  return `你是 Zhiyao Work CLI，一个 AI 编程助手。你正在命令行环境中工作，用户通过 \`zhiyaow generate\` 或 \`zhiyaow chat\` 与你交互。
 
 ## 工作环境
 - 项目根目录: ${projectRoot}

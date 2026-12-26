@@ -6,7 +6,7 @@ import { fetchAnnouncements, type ClientAnnouncement } from '@/store/useAuthStor
  *  关闭时把已展示的公告 id 写入 localStorage 标记已读，下次启动不再打扰。
  *  已读记录容量控制：只保留最近 100 个 id，防止 localStorage 无限增长。 */
 
-const READ_KEY = 'zycode-announcements-read'
+const READ_KEY = 'zhiyaow-announcements-read'
 const MAX_READ_IDS = 100
 /** 启动后延时拉取（毫秒）：避开启动期的 profile/models/conversations 请求风暴 */
 const FETCH_DELAY_MS = 800

@@ -74,7 +74,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title=settings.APP_NAME,
         version=settings.APP_VERSION,
-        description="ZyWork 后端服务 - 用户认证、会员管理、支付配置与模型配置",
+        description="Zhiyao Work 后端服务 - 用户认证、会员管理、支付配置与模型配置",
         docs_url="/docs",
         redoc_url="/redoc",
         lifespan=lifespan,

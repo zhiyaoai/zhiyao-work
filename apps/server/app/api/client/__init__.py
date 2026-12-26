@@ -1,6 +1,6 @@
 """客户端接口包。
 
-供 ZyWork 前端调用。
+供 Zhiyao Work 前端调用。
 """
 
 from fastapi import APIRouter

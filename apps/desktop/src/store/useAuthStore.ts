@@ -145,7 +145,7 @@ export const useAuthStore = create<AuthState>()(
       },
     }),
     {
-      name: 'zycode-auth',
+      name: 'zhiyaow-auth',
       storage: encryptedStorage,
       partialize: (s) => ({ token: s.token, user: s.user, isAuthenticated: s.isAuthenticated }),
     },

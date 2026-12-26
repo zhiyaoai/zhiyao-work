@@ -16,7 +16,7 @@ const VIEWS: Array<{ id: BoardSideView; icon: typeof FolderOpen; label: string }
 ]
 
 /** 主题切换循环顺序（demo Rail 底部：日夜切换钮） */
-const THEME_CYCLE: ThemeName[] = ['zycode-dark', 'github-light', 'auto']
+const THEME_CYCLE: ThemeName[] = ['zhiyaow-dark', 'github-light', 'auto']
 
 /**
  * 画板工作台最左窄 Rail（demo v9 .rail 1:1）

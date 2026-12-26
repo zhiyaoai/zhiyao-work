@@ -2,7 +2,7 @@
  * 工具执行层 — CLI 模式下直接操作本地文件系统
  *
  * 与 Electron 版本不同，CLI 不通过 IPC，直接使用 Node.js API。
- * 工具定义与 ZyWork 前端 tools.ts 保持一致，但执行层独立实现。
+ * 工具定义与 Zhiyao Work 前端 tools.ts 保持一致，但执行层独立实现。
  */
 import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync, readdirSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'

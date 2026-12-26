@@ -249,7 +249,7 @@ onMounted(fetchData)
               <a-form-item label="短信签名" required>
                 <a-input
                   v-model:value="form.phone.sms_sign_name"
-                  placeholder="短信签名，如 ZyWork"
+                  placeholder="短信签名，如 Zhiyao Work"
                   :disabled="!form.phone.enabled"
                 />
               </a-form-item>

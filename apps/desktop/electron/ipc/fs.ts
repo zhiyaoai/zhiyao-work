@@ -371,7 +371,7 @@ export function registerFsIpc(getWin: () => BrowserWindow | null): void {
    *  主进程计算 os.homedir()（渲染进程无法直接获取），递归创建后返回路径 */
   ipcMain.handle('fs:ensureWorkDir', async (): Promise<string> => {
     const os = await import('node:os')
-    const baseDir = path.join(os.homedir(), '.zycode-workspace')
+    const baseDir = path.join(os.homedir(), '.zhiyaow-workspace')
     const now = new Date()
     const pad = (n: number) => String(n).padStart(2, '0')
     const today = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`

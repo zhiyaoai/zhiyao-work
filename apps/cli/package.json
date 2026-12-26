@@ -1,9 +1,9 @@
 {
-  "name": "zywork-cli",
+  "name": "zhiyao-work-cli",
   "version": "1.0.2",
-  "description": "ZyWork CLI — AI 编程命令行工具，连接远程后端实现自然语言生成代码",
+  "description": "Zhiyao Work CLI — AI 编程命令行工具，连接远程后端实现自然语言生成代码",
   "bin": {
-    "zywork": "dist/index.js"
+    "zhiyaow": "dist/index.js"
   },
   "type": "module",
   "scripts": {

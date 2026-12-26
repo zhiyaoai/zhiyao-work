@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 工具管理页：客户端 AI 可用工具的目录总览（画板工作台全量下发，三模式白名单概念已下线）
 // 数据源：客户端登录后上报的目录快照（GET /admin/tools/catalog，
-// 单源派生自 ZyCode definitions.ts——消除前后台双维护遗漏）。
+// 单源派生自 Zhiyao Work definitions.ts——消除前后台双维护遗漏）。
 // 内置静态目录仅作 fallback：后端无快照（客户端从未上报）时兜底展示。
 import { computed, h, onMounted, ref } from 'vue'
 import { ReloadOutlined, ToolOutlined } from '@ant-design/icons-vue'
@@ -13,7 +13,7 @@ const source = ref<'reported' | 'fallback'>('fallback')
 const clientVersion = ref<string | null>(null)
 const reportedAt = ref<string | null>(null)
 
-// fallback：与 ZyCode 前端保持一一对应（schema：src/lib/tools/definitions.ts；实现：src/lib/tools/handlers/<组>.ts）
+// fallback：与 Zhiyao Work 前端保持一一对应（schema：src/lib/tools/definitions.ts；实现：src/lib/tools/handlers/<组>.ts）
 // MCP 工具（mcp__ 前缀）由用户独立配置，不在此列
 const FALLBACK_GROUPS: ToolCatalogGroup[] = [
   {
@@ -163,7 +163,7 @@ function fmtTime(iso: string | null): string {
       style="margin: 0 24px 16px"
       :message="source === 'reported'
         ? `客户端上报的实时目录（版本 ${clientVersion ?? '未知'}，上报于 ${fmtTime(reportedAt)}）。画板工作台全量下发工具（运行时守卫兜底），三模式白名单概念已下线。MCP 工具（mcp__ 前缀）由用户独立配置，不受此目录限制。`
-        : '暂无客户端上报快照（展示内置静态目录）——启动一次 ZyCode 客户端并登录即可自动上报。画板工作台全量下发工具（运行时守卫兜底），三模式白名单概念已下线。MCP 工具（mcp__ 前缀）由用户独立配置，不受此目录限制。'"
+        : '暂无客户端上报快照（展示内置静态目录）——启动一次 Zhiyao Work 客户端并登录即可自动上报。画板工作台全量下发工具（运行时守卫兜底），三模式白名单概念已下线。MCP 工具（mcp__ 前缀）由用户独立配置，不受此目录限制。'"
     />
 
     <a-row :gutter="[16, 16]" style="padding: 0 24px">

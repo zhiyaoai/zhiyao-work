@@ -13,7 +13,7 @@ export class GitRepo {
   private staged = new Set<string>() // 已暂存路径
   private commits: GitCommit[] = []
   private headOid: string | null = null
-  private author = 'ZyWork User'
+  private author = 'Zhiyao Work User'
   private email = 'user@example.com'
   private commitSnapshots = new Map<string, Map<string, string>>()
   /**

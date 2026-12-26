@@ -1,5 +1,5 @@
 /**
- * zywork chat — 交互式对话
+ * zhiyaow chat — 交互式对话
  *
  * REPL 模式：用户输入 → AI 回复（含工具调用）→ 等待下一次输入。
  * 支持多轮对话，上下文保持。
@@ -21,7 +21,7 @@ export async function chatCommand(): Promise<void> {
   const config = loadConfig()
 
   if (!config.token) {
-    console.error(chalk.red('\n  请先登录: zywork login\n'))
+    console.error(chalk.red('\n  请先登录: zhiyaow login\n'))
     process.exit(1)
   }
 
@@ -36,7 +36,7 @@ export async function chatCommand(): Promise<void> {
   const projectRoot = process.cwd()
   console.log(chalk.cyan(`
   ╔══════════════════════════════════════╗
-  ║         ZyWork Chat (交互模式)        ║
+  ║         Zhiyao Work Chat (交互模式)        ║
   ╚══════════════════════════════════════╝
 `))
   console.log(chalk.dim(`  项目: ${projectRoot}`))

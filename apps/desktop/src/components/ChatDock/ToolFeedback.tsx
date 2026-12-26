@@ -137,7 +137,7 @@ function ToolStepRow({ step }: { step: ToolStep }) {
     void st.openFile(path, content)
     const targetLine = line ?? 1
     window.setTimeout(() => {
-      window.dispatchEvent(new CustomEvent('zycode:scroll-to-line', { detail: { path, line: targetLine } }))
+      window.dispatchEvent(new CustomEvent('zhiyaow:scroll-to-line', { detail: { path, line: targetLine } }))
     }, 60)
   }
   return (

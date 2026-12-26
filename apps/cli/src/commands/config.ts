@@ -1,16 +1,16 @@
 /**
- * zywork config — 配置管理
+ * zhiyaow config — 配置管理
  *
- * zywork config set server <url>   设置服务器地址
- * zywork config get                查看当前配置
- * zywork config logout             退出登录
+ * zhiyaow config set server <url>   设置服务器地址
+ * zhiyaow config get                查看当前配置
+ * zhiyaow config logout             退出登录
  */
 import chalk from 'chalk'
 import { loadConfig, saveConfig } from '../utils/config.js'
 
 export function configGetCommand(): void {
   const config = loadConfig()
-  console.log(chalk.cyan('\n  ZyWork 配置\n'))
+  console.log(chalk.cyan('\n  Zhiyao Work 配置\n'))
   console.log(`  ${chalk.dim('服务器:')}    ${config.server}`)
   console.log(`  ${chalk.dim('Token:')}     ${config.token ? chalk.green('已设置') : chalk.red('未设置')}`)
   console.log(`  ${chalk.dim('模型 ID:')}   ${config.modelId || '未设置（使用默认）'}`)

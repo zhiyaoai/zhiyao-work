@@ -711,7 +711,7 @@ function PrivacyTab() {
       <div className="bg-zy-bg-elev rounded-lg p-3">
         <div className="text-xs font-medium mb-1">本地日志</div>
         <p className="text-xs text-zy-text-soft leading-relaxed">
-          工具调用与崩溃日志保留在本机 <code className="px-1 py-0.5 bg-zy-bg rounded text-zy-cyan">~/.zycode/logs</code>（7 天，自动脱敏密钥），
+          工具调用与崩溃日志保留在本机 <code className="px-1 py-0.5 bg-zy-bg rounded text-zy-cyan">~/.zhiyaow/logs</code>（7 天，自动脱敏密钥），
           可在日志视图一键导出报障，不主动上传。
         </p>
       </div>

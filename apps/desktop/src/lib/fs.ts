@@ -23,7 +23,7 @@ interface DesktopFSAPI {
   exists: (rootPath: string, relPath: string) => Promise<boolean>
   /** 用系统关联应用打开文件（pptx→PowerPoint 等；无关联程序时资源管理器定位） */
   openInSystemApp: (rootPath: string, relPath: string) => Promise<{ ok: boolean; mode: 'opened' | 'revealed' | 'failed'; message: string }>
-  /** 确保 Work 模式默认工作目录存在（~/.zycode-workspace/），返回绝对路径 */
+  /** 确保 Work 模式默认工作目录存在（~/.zhiyaow-workspace/），返回绝对路径 */
   ensureWorkDir: () => Promise<string>
 }
 
@@ -157,7 +157,7 @@ export async function buildProjectHandleForPath(rootPath: string): Promise<Proje
   }
 }
 
-/** 打开 Work 模式默认工作目录（~/.zycode-workspace/）作为项目句柄。
+/** 打开 Work 模式默认工作目录（~/.zhiyaow-workspace/）作为项目句柄。
  *  无项目时 Explorer 文件树的兜底：与工具层 getEffectiveCwd 的 fallback 目录一致，
  *  挂载后文件树的展示/刷新/增删改查全部走现有 project 机制。 */
 export async function openFallbackProject(): Promise<ProjectHandle | null> {
@@ -457,9 +457,9 @@ export function createDemoProject(): ProjectHandle {
     'src/main.ts': `// 应用入口\nimport { createApp } from './app'\n\nconst app = createApp({\n  name: 'ZhiYaoAI',\n  version: '0.1.0',\n})\n\napp.start()\n`,
     'src/app.ts': `// 应用核心\nexport interface AppConfig {\n  name: string\n  version: string\n}\n\nexport function createApp(config: AppConfig) {\n  return {\n    config,\n    start() {\n      console.log(\`启动 \${config.name} v\${config.version}\`)\n    },\n  }\n}\n`,
     'src/utils/math.ts': `// 数学工具\nexport function add(a: number, b: number): number {\n  return a + b\n}\n\nexport function multiply(a: number, b: number): number {\n  return a * b\n}\n`,
-    'package.json': `{\n  "name": "zywork-demo",\n  "version": "0.1.0",\n  "type": "module"\n}\n`,
+    'package.json': `{\n  "name": "zhiyao-work-demo",\n  "version": "0.1.0",\n  "type": "module"\n}\n`,
   }
-  const tree: FileNode = { name: 'zywork-demo', path: '.', kind: 'dir', children: [] }
+  const tree: FileNode = { name: 'zhiyao-work-demo', path: '.', kind: 'dir', children: [] }
   const dirs = new Map<string, FileNode>()
   dirs.set('.', tree)
   type DirNode = FileNode & { children: FileNode[] }
@@ -485,7 +485,7 @@ export function createDemoProject(): ProjectHandle {
   }
   sortTree(tree)
   return {
-    name: 'zywork-demo',
+    name: 'zhiyao-work-demo',
     mode: 'upload',
     tree,
     isGit: true,

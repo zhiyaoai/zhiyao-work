@@ -1,6 +1,6 @@
-# Zywork Server — 后端服务
+# Zhiyao Work Server — 后端服务
 
-基于 FastAPI 的后端服务，为 ZyWork 客户端和管理后台提供统一 LLM 网关（三协议流式转发 + 多 Key 池）、积分计费、会员/支付/运营闭环、画布工作流执行、MCP 接入与办公文档工具链。
+基于 FastAPI 的后端服务，为 Zhiyao Work 客户端和管理后台提供统一 LLM 网关（三协议流式转发 + 多 Key 池）、积分计费、会员/支付/运营闭环、画布工作流执行、MCP 接入与办公文档工具链。
 
 ## 技术栈
 
@@ -36,6 +36,9 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 ## 运行测试
 
 ```bash
+# 安装含测试依赖（pytest / pytest-asyncio / aiosqlite）
+pip install -r requirements-dev.txt
+
 # 需要先有 .env（测试会导入 app.core.security，其模块级校验会读取配置）
 cp .env.example .env
 # 编辑 .env：把 DB_PASSWORD / JWT_SECRET_KEY / ADMIN_PASSWORD 换成非占位的任意值
@@ -50,7 +53,7 @@ python -m pytest tests -q
 ## 项目结构
 
 ```
-Zycode-server/
+apps/server/
 ├── app/
 │   ├── main.py              # 应用入口（lifespan 建表/调度器、中间件栈、全局异常脱敏）
 │   ├── config.py            # 静态配置（.env，缺项启动失败）

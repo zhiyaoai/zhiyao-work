@@ -2,7 +2,7 @@
  * 应用内自动更新（P5③，gap-roadmap）
  *
  * electron-updater（generic provider 指向自有更新服务器）：
- * - 更新源：环境变量 ZYCODE_UPDATE_URL 或打包配置 build.publish（未配置时静默禁用，
+ * - 更新源：环境变量 ZHIYAOW_UPDATE_URL 或打包配置 build.publish（未配置时静默禁用，
  *   与现有「提示型更新弹窗」共存——弹窗跳下载页的旧路径保持可用）
  * - 事件转发：checking-for-update / update-available / update-not-available /
  *   download-progress / update-downloaded / error → 'zy:updater' 推送到渲染层
@@ -21,7 +21,7 @@ import electronUpdater, { type UpdateInfo } from 'electron-updater'
 
 const { autoUpdater } = electronUpdater
 
-const UPDATE_URL = process.env.ZYCODE_UPDATE_URL || ''
+const UPDATE_URL = process.env.ZHIYAOW_UPDATE_URL || ''
 
 export interface UpdaterStateEvent {
   status:
@@ -56,7 +56,7 @@ function broadcast(win: BrowserWindow | null, ev: UpdaterStateEvent): void {
 export function registerUpdaterIpc(getMainWindow: () => BrowserWindow | null): void {
   // ---- 渲染层主动控制通道 ----
   ipcMain.handle('updater:check', async () => {
-    if (!UPDATE_URL) return { ok: false, detail: '未配置更新源（ZYCODE_UPDATE_URL）' }
+    if (!UPDATE_URL) return { ok: false, detail: '未配置更新源（ZHIYAOW_UPDATE_URL）' }
     try {
       const result = await autoUpdater.checkForUpdates()
       return { ok: true, version: result?.updateInfo?.version ?? null }

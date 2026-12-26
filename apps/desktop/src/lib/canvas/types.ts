@@ -1,6 +1,6 @@
 /**
  * Canvas 图模型类型定义
- * 从 ZeroLu/open-canvas 移植，精简为 ZyWork P0 所需核心类型
+ * 从 ZeroLu/open-canvas 移植，精简为 Zhiyao Work P0 所需核心类型
  * 参考：https://github.com/ZeroLu/open-canvas/blob/main/shared/lib/canvas/types.ts
  */
 

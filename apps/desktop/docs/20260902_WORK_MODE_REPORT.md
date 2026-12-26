@@ -1,14 +1,14 @@
-# ZyWork Work 模式完整功能报告
+# Zhiyao Work 办公（Work）模式完整功能报告
 
 > 报告日期：2026-08-30
-> 范围：Work（办公）模式前端（ZyWork）+ 后端（Zycode-server）全链路功能梳理
+> 范围：Work（办公）模式前端（Zhiyao Work）+ 后端（apps/server）全链路功能梳理
 > 依据：基于当前代码库实际调研，所有结论均标注源码位置
 
 ---
 
 ## 一、模式定位与总体架构
 
-ZyWork 采用三模式体系（[types/index.ts:74](apps/desktop/src/types/index.ts#L74)）：
+Zhiyao Work 采用三模式体系（[types/index.ts:74](apps/desktop/src/types/index.ts#L74)）：
 
 ```typescript
 export type AppMode = 'work' | 'code' | 'design'

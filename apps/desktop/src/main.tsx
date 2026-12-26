@@ -25,7 +25,7 @@ function isUniverNoiseError(err: { name?: string; message?: string } | undefined
 window.addEventListener('unhandledrejection', (e) => {
   if (isUniverNoiseError(e.reason as { name?: string; message?: string } | undefined)) {
     e.preventDefault()
-    console.warn('[zycode] 已忽略 Univer 销毁链路的无害噪音（async），功能不受影响', e.reason)
+    console.warn('[zhiyaow] 已忽略 Univer 销毁链路的无害噪音（async），功能不受影响', e.reason)
   }
 })
 
@@ -34,7 +34,7 @@ window.addEventListener(
   (e) => {
     if (isUniverNoiseError(e.error ?? { message: e.message })) {
       e.preventDefault()
-      console.warn('[zycode] 已忽略 Univer 销毁链路的无害噪音（sync），功能不受影响', e.error ?? e.message)
+      console.warn('[zhiyaow] 已忽略 Univer 销毁链路的无害噪音（sync），功能不受影响', e.error ?? e.message)
     }
   },
   true,

@@ -323,7 +323,7 @@ export async function terminalHandler(ctx: ToolCtx): Promise<ToolResult> {
               shownOutput = `〔关键信息〕\n${keyLines.join('\n')}\n\n${shownOutput}`
             }
           }
-          // 端口占用结构化提示：EADDRINUSE 常见于 ZyWork 崩溃重启后残留的 dev server（孙进程
+          // 端口占用结构化提示：EADDRINUSE 常见于 Zhiyao Work 崩溃重启后残留的 dev server（孙进程
           // 不随 PTY 级联终止）。不提示时 AI 常见误反应是换端口重起或反复重试，状态更混乱；
           // 给出端口 + 可执行处置命令，让 AI 一步处理
           const portMatch = output.match(/EADDRINUSE[^\d]{0,80}?(\d{3,5})/i) || output.match(/port (\d{3,5}) (?:is )?already in use/i)
@@ -655,8 +655,8 @@ export async function terminalHandler(ctx: ToolCtx): Promise<ToolResult> {
         const cwd = project.rootPath || project.name || '.'
         // -b 显示分支名；--porcelain 稳定可解析格式
         // 用 ===MARKER=== 分隔三段输出，便于按段切分（diff --stat 本身无段标识）
-        const MARK_UNSTAGED = '===ZYCODE_DIFF_UNSTAGED==='
-        const MARK_STAGED = '===ZYCODE_DIFF_STAGED==='
+        const MARK_UNSTAGED = '===ZHIYAOW_DIFF_UNSTAGED==='
+        const MARK_STAGED = '===ZHIYAOW_DIFF_STAGED==='
         const cmd = `git status --porcelain=v1 -b && echo ${MARK_UNSTAGED} && git diff --stat && echo ${MARK_STAGED} && git diff --cached --stat`
 
         const raw = await desktopAPI.runCommandPty(cmd, cwd, { timeout: TIMEOUTS.PTY_COMMAND })

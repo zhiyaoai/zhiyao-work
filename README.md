@@ -98,7 +98,7 @@ Electron 桌面端 + FastAPI 后端 + Vue 管理后台 + CLI 的完整四件套�
 
 ### CLI
 
-`zywork login / generate / chat / models / config get|set|logout / connect`
+`zhiyaow login / generate / chat / models / config get|set|logout / connect`
 
 ---
 
@@ -176,7 +176,7 @@ npm run dev
 cd apps/cli
 npm install
 npm run build
-npm link                # 之后可直接用 zywork 命令
+npm link                # 之后可直接用 zhiyaow 命令
 ```
 
 ---

@@ -174,6 +174,6 @@ async def delete_mcp_server(
 # 原因：云端代连是单点故障（后端不部署所有用户 MCP 不可用）、本地 stdio 型服务器
 # 永远连不上、调用多绕一跳。后端降级为纯目录/配置服务（本文件剩余 CRUD + mcp_catalog）。
 # mcp_client.py 已删除（2026-10-30）：连接池逻辑已由客户端本地实现取代
-# （ZyCode/electron/ipc/mcp.ts，三传输 + 连接池 + 自动重连）。
+# （apps/desktop/electron/ipc/mcp.ts，三传输 + 连接池 + 自动重连）。
 # ============================================================
 

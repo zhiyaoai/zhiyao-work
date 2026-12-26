@@ -8,8 +8,8 @@
 /**
  * 后端 API 基础地址（仅 origin，不含 /api 前缀）
  *
- * 注意：ZyWork 的 .env 中 VITE_API_BASE_URL 可能配置为带 /api 后缀
- * （与 Zy-code-admin 端共享同一变量名时的历史遗留），此处统一剥离尾部 /api，
+ * 注意：Zhiyao Work 的 .env 中 VITE_API_BASE_URL 可能配置为带 /api 后缀
+ * （与 apps/admin 端共享同一变量名时的历史遗留），此处统一剥离尾部 /api，
  * 保证下方所有请求路径形如 `${API_BASE_URL}/api/client/...` 不会出现双 /api。
  */
 const _RAW_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000').replace(/\/api\/?$/, '')

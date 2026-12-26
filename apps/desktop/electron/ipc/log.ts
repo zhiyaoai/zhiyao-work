@@ -60,10 +60,10 @@ function redactDeep(value: unknown, depth = 0): unknown {
   return value
 }
 
-/** 日志目录：~/.zycode/logs/，按日切分 trace-YYYYMMDD.jsonl。
+/** 日志目录：~/.zhiyaow/logs/，按日切分 trace-YYYYMMDD.jsonl。
  *  保留 7 天，超过自动删除（启动时清理一次） */
 function getLogDir(): string {
-  const logDir = path.join(app.getPath('home'), '.zycode', 'logs')
+  const logDir = path.join(app.getPath('home'), '.zhiyaow', 'logs')
   if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true })
   return logDir
 }
@@ -213,7 +213,7 @@ export function registerLogIpc(): void {
       const merged = files.map((f) => fs.readFileSync(path.join(logDir, f), 'utf8')).join('')
       const { canceled, filePath } = await dialog.showSaveDialog({
         title: opts?.date ? `导出 ${opts.date} 日志` : `导出全部日志（${files.length} 天）`,
-        defaultPath: opts?.date ? `zycode-trace-${opts.date}.jsonl` : 'zycode-trace-all.jsonl',
+        defaultPath: opts?.date ? `zhiyaow-trace-${opts.date}.jsonl` : 'zhiyaow-trace-all.jsonl',
         filters: [{ name: 'JSONL 日志', extensions: ['jsonl'] }],
       })
       if (canceled || !filePath) return { ok: false, detail: '已取消' }

@@ -1,16 +1,16 @@
 #!/usr/bin/env node
 /**
- * ZyWork CLI — 主入口
+ * Zhiyao Work CLI — 主入口
  *
  * 命令结构:
- *   zywork login              登录
- *   zywork generate <描述>    一次性生成
- *   zywork chat               交互式对话
- *   zywork models             查看模型
- *   zywork config set <k> <v> 设置配置
- *   zywork config get         查看配置
- *   zywork config logout      退出登录
- *   zywork connect --editor <name>  编辑器集成
+ *   zhiyaow login              登录
+ *   zhiyaow generate <描述>    一次性生成
+ *   zhiyaow chat               交互式对话
+ *   zhiyaow models             查看模型
+ *   zhiyaow config set <k> <v> 设置配置
+ *   zhiyaow config get         查看配置
+ *   zhiyaow config logout      退出登录
+ *   zhiyaow connect --editor <name>  编辑器集成
  */
 import { Command } from 'commander'
 import chalk from 'chalk'
@@ -25,8 +25,8 @@ import { loadConfig } from './utils/config.js'
 const program = new Command()
 
 program
-  .name('zywork')
-  .description('ZyWork CLI — AI 编程命令行工具')
+  .name('zhiyaow')
+  .description('Zhiyao Work CLI — AI 编程命令行工具')
   .version('1.0.0')
   .hook('preAction', (cmd) => {
     // 非登录/配置命令需要检查登录状态
@@ -37,26 +37,26 @@ program
       cmdChain.push(current.name())
       current = current.parent
     }
-    const noAuthCommands = ['login', 'config', 'help', '--version', '-V', 'zywork']
+    const noAuthCommands = ['login', 'config', 'help', '--version', '-V', 'zhiyaow']
     const needsAuth = !cmdChain.some((name) => noAuthCommands.includes(name))
     if (needsAuth) {
       const config = loadConfig()
       if (!config.token) {
-        console.error(chalk.red('\n  请先登录: zywork login\n'))
+        console.error(chalk.red('\n  请先登录: zhiyaow login\n'))
         process.exit(1)
       }
     }
   })
 
-// zywork login
+// zhiyaow login
 program
   .command('login')
-  .description('登录 ZyWork（邮箱验证码）')
+  .description('登录 Zhiyao Work（邮箱验证码）')
   .action(async () => {
     await loginCommand()
   })
 
-// zywork generate '描述'
+// zhiyaow generate '描述'
 program
   .command('generate <description>')
   .description('根据自然语言描述生成代码')
@@ -64,7 +64,7 @@ program
     await generateCommand(description)
   })
 
-// zywork chat
+// zhiyaow chat
 program
   .command('chat')
   .description('交互式 AI 对话')
@@ -72,7 +72,7 @@ program
     await chatCommand()
   })
 
-// zywork models
+// zhiyaow models
 program
   .command('models')
   .description('查看可用模型列表')
@@ -80,7 +80,7 @@ program
     await modelsCommand()
   })
 
-// zywork config
+// zhiyaow config
 const configCmd = program
   .command('config')
   .description('配置管理')
@@ -106,14 +106,14 @@ configCmd
     configLogoutCommand()
   })
 
-// zywork connect --editor vscode
+// zhiyaow connect --editor vscode
 program
   .command('connect')
   .description('编辑器集成')
   .option('--editor <name>', '编辑器名称: vscode, jetbrains, vim')
   .action((options: { editor?: string }) => {
     if (!options.editor) {
-      console.error(chalk.red('\n  请指定编辑器: zywork connect --editor vscode\n'))
+      console.error(chalk.red('\n  请指定编辑器: zhiyaow connect --editor vscode\n'))
       process.exit(1)
     }
     connectCommand(options.editor)

@@ -100,7 +100,7 @@ function handleLogout() {
       <!-- Logo -->
       <div class="logo">
         <span class="logo-icon">Z</span>
-        <span v-if="!collapsed" class="logo-text">zywork 管理后台</span>
+        <span v-if="!collapsed" class="logo-text">Zhiyao Work 管理后台</span>
       </div>
       <a-menu
         v-model:selectedKeys="selectedKeys"

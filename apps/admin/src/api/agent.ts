@@ -1,7 +1,7 @@
 // 智能体管理接口（后端 /api/admin/agents）
 import request from './index'
 
-/** 内置矢量头像（与前台 ZyCode useAgentStore DEFAULT_AGENT_AVATARS 同源同 key）：
+/** 内置矢量头像（与前台 Zhiyao Work useAgentStore DEFAULT_AGENT_AVATARS 同源同 key）：
  *  icon 存短 key（"zy:xiaohong"），渲染时查本表得内联 data URI——
  *  后台与用户端展示一致，不依赖网络取图 */
 const AVATAR_SVG = (bg: string, body: string) =>
@@ -48,7 +48,7 @@ export const DEFAULT_AGENT_AVATARS: Record<string, string> = {
 }
 
 /**
- * 3D 风格上半身虚拟形象（H4，与前台 ZyCode useAgentStore AGENT_FIGURES 同源同 key）：
+ * 3D 风格上半身虚拟形象（H4，与前台 Zhiyao Work useAgentStore AGENT_FIGURES 同源同 key）：
  * 256×256 静态 SVG 退底图。admin 列表头像列与编辑弹窗预览优先用形象图，
  * 与前台 agent 形象展示保持一致。
  */

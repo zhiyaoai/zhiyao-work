@@ -4,7 +4,7 @@ export default {
   theme: {
     extend: {
       colors: {
-        // ZyWork 专属主题色板
+        // Zhiyao Work 专属主题色板
         // 色值引用 CSS 变量（rgb(var(--x) / <alpha>) 格式），
         // 变量按 body[data-theme] 切换，实现全局主题换色。
         // 命名规范：每个语义色只有一个名字，不设别名

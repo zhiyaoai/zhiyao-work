@@ -33,7 +33,7 @@ function getXTermTheme() {
       brightCyan: '#3192aa', brightWhite: '#818b98',
     }
   }
-  // 夜间：ZyWork Dark 暗色终端
+  // 夜间：Zhiyao Work Dark 暗色终端
   return {
     background: '#0d1117',
     foreground: '#e6edf3',

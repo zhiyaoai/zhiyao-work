@@ -336,7 +336,7 @@ async def github_callback(
         record["status"] = "ok"
         record["token"] = token
         record["user"] = UserOut.model_validate(user).model_dump(mode="json")
-        return _render_callback_html(True, "登录成功，请返回 ZyWork 应用")
+        return _render_callback_html(True, "登录成功，请返回 Zhiyao Work 应用")
     except Exception as e:
         record["status"] = "error"
         record["error"] = str(e)
@@ -449,7 +449,7 @@ def _render_callback_html(ok: bool, message: str) -> HTMLResponse:
 h1{{font-size:20px;margin:0 0 8px;color:#111827}}p{{color:#6b7280;margin:0}}</style></head>
 <body><div class="card"><div class="icon">{('✓') if ok else ('×')}</div>
 <h1>{title}</h1><p>{message}</p>
-<p style="margin-top:16px;font-size:13px;color:#9ca3af">现在可以关闭此页面，返回 ZyWork 应用</p>
+<p style="margin-top:16px;font-size:13px;color:#9ca3af">现在可以关闭此页面，返回 Zhiyao Work 应用</p>
 </div></body></html>"""
     )
 

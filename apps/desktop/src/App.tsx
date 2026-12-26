@@ -36,7 +36,7 @@ function fnvHash(s: string): string {
   return h.toString(36)
 }
 
-/** 登录页固定主题（夜间 ZyCode Dark + 紫色品牌强调色）
+/** 登录页固定主题（夜间 Zhiyao Work Dark + 紫色品牌强调色）
  *  登录/启动加载分支容器上声明的 CSS 变量会截断从 body 继承的
  *  data-theme 主题变量与 applyAccent 写入的 inline 强调色，
  *  使登录页不随日/夜间与强调色设置变化，始终呈现统一品牌视觉 */

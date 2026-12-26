@@ -49,7 +49,7 @@ interface DesktopFSAPI {
   exists: (rootPath: string, relPath: string) => Promise<boolean>
   /** 用系统关联应用打开文件（pptx→PowerPoint/WPS、xlsx→Excel 等；无关联程序时资源管理器定位） */
   openInSystemApp: (rootPath: string, relPath: string) => Promise<{ ok: boolean; mode: 'opened' | 'revealed' | 'failed'; message: string }>
-  /** 确保 Work 模式默认工作目录存在（~/.zycode-workspace/），返回绝对路径 */
+  /** 确保 Work 模式默认工作目录存在（~/.zhiyaow-workspace/），返回绝对路径 */
   ensureWorkDir: () => Promise<string>
   /** 读取剪贴板图片（粘贴原生截图时 clipboardData.files 为空，走主进程读取），返回 dataUrl；无图片返回 null */
   clipboardReadImage: () => Promise<string | null>

@@ -1,4 +1,4 @@
-# ZyWork — AI 原生一体化工作台
+# Zhiyao Work — AI 原生一体化工作台
 
 基于 Electron + React 的轻量级 AI 原生一体化工作台，涵盖办公（Work）、编程（Code）、设计（Design）三大模式，集成文档生成、代码编辑器、终端、文件管理器与 AI 对话面板。
 
@@ -41,13 +41,13 @@ npm run dev:electron
 
 - `node-pty` 为原生模块，**必须在目标平台上执行打包**（Windows 打 win、mac 打 mac、Linux 打 linux），无法可靠交叉编译
 - 三平台同时出包推荐使用 GitHub Actions 矩阵构建（`matrix: [macos-latest, windows-latest, ubuntu-latest]`），各平台独立运行对应 `dist:xxx` 脚本
-- 产物输出至 `release/` 目录，命名格式：`ZyWork-{版本}-{平台}-{架构}.{ext}`
+- 产物输出至 `release/` 目录，命名格式：`Zhiyao Work-{版本}-{平台}-{架构}.{ext}`
 - macOS 如需分发，需补充 Apple 开发者证书进行代码签名
 
 ## 项目结构
 
 ```
-ZyWork/
+Zhiyao Work/
 ├── electron/
 │   ├── main.ts            # 主进程（窗口、PTY、文件监听）
 │   └── preload.ts         # 预加载脚本（IPC API 暴露）
@@ -108,7 +108,7 @@ VITE_API_BASE_URL=https://your-server.com
 
 ### UI 设计系统
 
-- **6 套主题**: ZyWork Dark / GitHub Dark / GitHub Light / Tokyo Night / Dracula / One Dark，CSS 变量驱动全局换色
+- **6 套主题**: Zhiyao Work Dark / GitHub Dark / GitHub Light / Tokyo Night / Dracula / One Dark，CSS 变量驱动全局换色
 - **品牌色统一**: 强调色（紫色）跨主题保持一致，仅背景/文字层次随主题切换
 - **卡片化布局**: 活动栏、文件树、编辑器、终端、AI 面板均为独立圆角卡片，区域间留白
 - **对话框一体化**: 模型选择、消耗速率徽章、发送按钮收进输入框容器内部（对标 Trae）

@@ -1,4 +1,4 @@
-# ZyCode Admin — 管理后台
+# Zhiyao Work Admin — 管理后台
 
 基于 Vue 3 + Ant Design Vue 的管理后台，管理用户、模型配置与 Key 池健康、会员与积分、支付、智能体/模板、以及完整运营体系（公告/邀请/兑换码/注册奖励）。
 
@@ -33,7 +33,7 @@ npm run build
 VITE_API_BASE_URL=http://localhost:8000/api
 ```
 
-管理员账号由后端（Zycode-server）首次启动时创建——若 `ADMIN_PASSWORD` 为弱口令，服务端会自动生成 16 位随机密码并**打印在启动日志中（仅一次）**。请查阅后端控制台输出获取初始凭据，登录后立即修改。
+管理员账号由后端（apps/server）首次启动时创建——若 `ADMIN_PASSWORD` 为弱口令，服务端会自动生成 16 位随机密码并**打印在启动日志中（仅一次）**。请查阅后端控制台输出获取初始凭据，登录后立即修改。
 
 ## 功能模块
 
@@ -57,7 +57,7 @@ VITE_API_BASE_URL=http://localhost:8000/api
 ## 项目结构
 
 ```
-Zy-code-admin/
+apps/admin/
 ├── src/
 │   ├── api/                # API 请求封装（13 个模块，统一走 index.ts 实例）
 │   ├── layouts/

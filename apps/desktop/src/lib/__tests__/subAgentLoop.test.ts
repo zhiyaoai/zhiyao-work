@@ -106,7 +106,7 @@ describe('applyDiskThresholdGate（落盘执行）', () => {
 
     // 落盘发生
     expect(writes.length).toBe(1)
-    expect(writes[0].rel).toMatch(/^\.zywork\/tmp\/tool-results\/read_file-\w+\.txt$/)
+    expect(writes[0].rel).toMatch(/^\.zhiyaow\/tmp\/tool-results\/read_file-\w+\.txt$/)
     expect(writes[0].content).toBe(big.data!) // 完整原文落盘
 
     // 摘要结构：落盘路径 + 续读指引 + 行号锚（正文首行 = data 第 2 行）

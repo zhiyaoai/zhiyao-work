@@ -3,7 +3,7 @@ import react from '@vitejs/plugin-react'
 import basicSsl from '@vitejs/plugin-basic-ssl'
 import path from 'node:path'
 
-// ZyWork 配置
+// Zhiyao Work 配置
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
   // 代理目标：从 .env 读取，未配置时用 OpenAI 官方地址兜底
@@ -34,7 +34,7 @@ export default defineConfig(({ mode }) => {
       strictPort: false,
       watch: {
         // 安全网：忽略可能出现在项目内的 Electron 运行时数据目录。
-        // 主修复在 electron/main.ts 中已将 userData 移至 ~/.zycode-dev-data
+        // 主修复在 electron/main.ts 中已将 userData 移至 ~/.zhiyaow-dev-data
         // （项目根目录外），chokidar 不会扫描到它。此处保留函数式 ignored
         // 作为额外保护，防止意外在项目内创建 .electron-data 目录时触发
         // EBUSY 崩溃（Electron 锁定的 Cookies/leveldb 文件无法被 fs.watch）。

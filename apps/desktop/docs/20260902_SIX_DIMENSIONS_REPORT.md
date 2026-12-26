@@ -1,6 +1,6 @@
-# ZyWork 六大维度深度分析报告
+# Zhiyao Work 六大维度深度分析报告
 
-> 品牌升级 ZyCode → ZyWork 已全量完成（主程序 / 后端 / CLI / 后台管理，构建验证通过，dist 零残留）。
+> 品牌升级 Zhiyao Work → Zhiyao Work 已全量完成（主程序 / 后端 / CLI / 后台管理，构建验证通过，dist 零残留）。
 > 本报告为品牌升级后的首份全面代码审计，覆盖六大维度，所有关键论断均经过代码抽查验证。
 
 ---
@@ -182,7 +182,7 @@ ActivityBar.tsx（无任何引用）
 
 ### 5.1 能力矩阵（15 路由约 70 端点）
 
-`Zy-code-admin`（Vue3）+ `Zycode-server`（FastAPI）已覆盖：用户管理、Key 池管理、用量统计、审计日志写入、模型配置、系统监控等。**亮点：Key 池管理（轮询 / 熔断 / 冷却 / RPM 限流 / 告警）超出同类标配水平**（[keypool.py](../../Zycode-server/app/services/keypool.py)）。
+`apps/admin`（Vue3）+ `apps/server`（FastAPI）已覆盖：用户管理、Key 池管理、用量统计、审计日志写入、模型配置、系统监控等。**亮点：Key 池管理（轮询 / 熔断 / 冷却 / RPM 限流 / 告警）超出同类标配水平**（[keypool.py](../../apps/server/app/services/keypool.py)）。
 
 ### 5.2 八大缺口（按运营影响排序）
 
@@ -271,4 +271,4 @@ ActivityBar.tsx（无任何引用）
 
 ---
 
-*报告生成于品牌升级 ZyCode → ZyWork 完成之后；所有文件引用相对于 `ZyCode/docs/` 目录。*
+*报告生成于品牌升级 Zhiyao Work → Zhiyao Work 完成之后；所有文件引用相对于 `apps/desktop/docs/` 目录。*
