@@ -16,6 +16,7 @@ _WEAK_JWT_SECRETS = frozenset(
         "zycode-secret-key-change-in-production",
         "change-in-production",
         "change-me",
+        "change-me-to-a-random-64-byte-string",
         "secret",
     }
 )
@@ -52,6 +53,8 @@ _WEAK_PASSWORDS = frozenset(
         "zycode",
         "root",
         "change-me",
+        "change-me-please",
+        "change-this-strong-password",
     }
 )
 
