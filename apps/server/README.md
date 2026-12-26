@@ -31,7 +31,16 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ## 管理员账号
 
-由 `.env` 中 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 在首次启动时创建。**安全机制**：弱密码（<10 字符或命中常见弱值）会导致启动失败；若配置为弱口令，服务端自动生成 16 位随机密码并打印在启动日志（仅一次）。启动期同时校验 JWT_SECRET_KEY（≥32 字节）与 DB_PASSWORD（≥8 字符）强度。
+由 `.env` 中 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 在首次启动时创建。**安全机制**：弱密码（<10 字符或命中常见弱值）会导致启动失败。启动期同时校验 JWT_SECRET_KEY（≥32 字节且非模板占位值）与 DB_PASSWORD（≥8 字符且非已知弱值）强度。
+
+## 运行测试
+
+```bash
+# 需要先有 .env（测试会导入 app.core.security，其模块级校验会读取配置）
+cp .env.example .env
+# 编辑 .env：把 DB_PASSWORD / JWT_SECRET_KEY / ADMIN_PASSWORD 换成非占位的任意值
+python -m pytest tests -q
+```
 
 ## 部署约束（重要）
 
